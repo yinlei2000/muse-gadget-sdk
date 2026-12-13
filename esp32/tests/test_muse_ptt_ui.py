@@ -56,7 +56,7 @@ class StopWatchPTT(unittest.TestCase):
         # ble=1 builds: with Muse Gadgets BLE audio, where a press may go to the
         # phone instead.
         # Board 5: a touch board with the phone video view (CONFIG_MUSE_VIDEO), its input only.
-        # Board 6: the Stack-Chan with Live calls (its owner calls' own Mic), over BLE.
+        # Board 6: the Stack-Chan with Live calls (its owner calls' own Mic, no home listening), over BLE.
         for board, realtime, ble in ((1, 1, 0), (0, 1, 0), (1, 0, 0), (0, 0, 0), (2, 0, 0), (3, 0, 0),
                                      (4, 0, 0), (5, 0, 0), (1, 1, 1), (1, 0, 1), (6, 0, 1)):
             stage = Path(cls.tmp.name) / f'{board}-{realtime}-{ble}'
@@ -642,7 +642,7 @@ class StopWatchPTT(unittest.TestCase):
                 self.run_case('voice', scenario, realtime=0, ble=1)
 
     def test_owner_call_mic_decides_a_press_at_press_and_admission(self):
-        # The Stack-Chan with Live calls: in an owner call a
+        # The Stack-Chan with Live calls and no home listening: in an owner call a
         # press talks only over BLE with the call's Mic on.
         # Muted before the press (80), or a muted call (81) or a live call that
         # the Wi-Fi route can't carry (82) starting during the hold: no gesture,

@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Call-only controls. Same persistent
+/* Call-only controls. HOME listening is a separate opt-in. Same persistent
  * rectangles for native LVGL, direct-video overlay and touch routing. */
 #define MUSE_STACKCHAN_CALL_MIC_X 8
 #define MUSE_STACKCHAN_CALL_MIC_Y 8

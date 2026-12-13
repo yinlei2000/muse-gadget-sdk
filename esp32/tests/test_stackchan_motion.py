@@ -100,10 +100,13 @@ static int64_t esp_timer_get_time(void) {
 }
 
 #define CONFIG_MUSE_GADGET_BLE_LIVE_CALL 1
+#define CONFIG_MUSE_HANDSFREE_VAD 1
 /* What the board sees. */
 static muse_mode_t g_mode = MUSE_MODE_IDLE;
-static bool g_asleep, g_usb = true, g_owner_call;
+static bool g_asleep, g_usb = true, g_owner_call, g_handsfree, g_quiet_ack;
 static bool muse_call_owner_active(void) { return g_owner_call; }
+static bool muse_handsfree_enabled(void) { return g_handsfree; }
+static void muse_handsfree_motion_quiet(bool quiet) { g_quiet_ack = quiet; }
 static int g_pct = 80;   /* the latest reading's percentage; -1: none (the gauge off, or its control unread) */
 static muse_mode_t muse_state_mode(float *secs) { if (secs) *secs = 0; return g_mode; }
 static float muse_state_level(void) { return 0.5f; }
@@ -140,10 +143,14 @@ static void record(int kind, int id, int value) {
         sem_wait(&g_done);
     }
 }
+/* Frames the UART refuses (g_uart_refuse more), and whether what it took leaves in time (g_tx_late: not). */
+static int g_uart_refuse;
+static bool g_tx_late;
 static int uart_write_bytes(uart_port_t port, const char *src, size_t len) {
     (void)port;
     const uint8_t *b = (const uint8_t *)src;
     assert(len >= 8 && b[0] == 0xFF && b[1] == 0xFF);
+    if (g_uart_refuse > 0) { --g_uart_refuse; return -1; }   /* not on the bus */
     if (b[4] == 0x03 && b[5] == 40) record(TORQUE, b[2], b[6]);
     else if (b[4] == 0x03 && b[5] == 42) record(GOAL, b[2], (b[6] << 8) | b[7]);
     else if (b[4] == 0x02) record(READ, b[2], 0);
@@ -154,7 +161,7 @@ static int uart_write_bytes(uart_port_t port, const char *src, size_t len) {
 static int g_fb_pos = 690, g_fb_load, g_fb_current;
 static bool g_fb_ok = true;
 static int uart_flush_input(uart_port_t port) { (void)port; return 0; }
-static int uart_wait_tx_done(uart_port_t port, TickType_t t) { (void)port; (void)t; return 0; }
+static int uart_wait_tx_done(uart_port_t port, TickType_t t) { (void)port; (void)t; return g_tx_late ? ESP_ERR_TIMEOUT : ESP_OK; }
 static int uart_read_bytes(uart_port_t port, void *buf, uint32_t len, TickType_t t) {
     (void)port; (void)t;
     if (!g_fb_ok) return 0;
@@ -564,6 +571,43 @@ static void rejected_ack_keeps_state(void) {
     assert(count(at, TORQUE) == 0);   /* nothing left to release */
 }
 
+/* The microphone counts the head as quiet only once the torque-off went out: a frame the UART refuses, or a pair
+ * that doesn't leave it in time, is sent again on the next loop and only then acknowledged; then nothing more. */
+static void quiet_needs_the_frames_sent(void) {
+    start();
+    g_mode = MUSE_MODE_SPEAKING;
+    loops(4);
+    g_uart_refuse = 1;   /* the yaw's torque-off refused */
+    g_handsfree = true;
+    int at = g_nwrites;
+    loops(1);
+    assert(!g_quiet_ack && count(at, TORQUE) == 1);
+    g_tx_late = true;    /* both taken, not sent in time */
+    loops(1);
+    assert(!g_quiet_ack && count(at, TORQUE) == 3);
+    g_tx_late = false;
+    loops(1);
+    assert(g_quiet_ack && count(at, TORQUE) == 5);
+    at = g_nwrites;
+    loops(20);
+    assert(g_quiet_ack && g_nwrites == at);
+    for (int i = 0; i < g_nwrites; i++) assert(g_writes[i].kind != GOAL || i < at);
+    g_handsfree = false;
+    g_mode = MUSE_MODE_LISTENING;
+    loops(4);
+    assert(!g_quiet_ack && count(at, GOAL) >= 2);
+}
+
+/* With the servos' power cut and read back off (no servo writer this boot), the head is quiet without a frame. */
+static void base_off_is_quiet(void) {
+    s_base_off = true;
+    g_uart_refuse = 1 << 30;
+    start();
+    g_owner_call = true;
+    loops(2);
+    assert(g_quiet_ack && count(0, TORQUE) == 0);
+}
+
 #if MUSE_STACKCHAN_BRIDGE
 /* A person's power-off on a bridge build (video, or BLE audio without it). A render stop that isn't acknowledged, or
  * an audio lock that stays held, closes and releases nothing, and the backlight comes back. Once both are done, the
@@ -618,7 +662,7 @@ static void conversation_at_startup(void) {
     start();
     assert(count(0, GOAL) == 0 && count(0, TORQUE) == 0);
     loops(20);
-    assert(count(0, GOAL) == 0 && count(0, TORQUE) == 2);
+    assert(count(0, GOAL) == 0 && count(0, TORQUE) == 2 && g_quiet_ack);
     for (int i = 0; i < g_nwrites; i++) if (g_writes[i].kind == TORQUE) assert(g_writes[i].value == 0);
     int at = g_nwrites;
     loops(20);assert(g_nwrites == at);
@@ -641,6 +685,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "park")) park_interleave();
     else if (!strcmp(argv[1], "rejected_ack")) rejected_ack_keeps_state();
     else if (!strcmp(argv[1], "startup_call")) conversation_at_startup();
+    else if (!strcmp(argv[1], "quiet_sent")) quiet_needs_the_frames_sent();
+    else if (!strcmp(argv[1], "base_off")) base_off_is_quiet();
 #if MUSE_STACKCHAN_BRIDGE
     else if (!strcmp(argv[1], "video_power_off")) video_power_off();
 #endif
@@ -714,6 +760,12 @@ class StackChanMotionTest(unittest.TestCase):
 
     def test_a_stop_seen_too_late_leaves_the_motion_tasks_own_state(self):
         self.run_case("rejected_ack")
+
+    def test_the_head_counts_as_quiet_only_once_its_torque_off_went_out(self):
+        self.run_case("quiet_sent")
+
+    def test_with_the_servo_power_cut_the_head_is_quiet_without_a_frame(self):
+        self.run_case("base_off")
 
     def test_a_failed_power_off_on_a_video_build_restores_through_the_owners(self):
         self.run_case("video_power_off", self.video_exe)

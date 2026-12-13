@@ -132,9 +132,15 @@ void muse_ui_request_snapshot(void);
 bool muse_ui_update_prompt_shown(void);
 /* A card that asks for a press or a code is up: pairing, an update, or the passcode keypad. Any task. */
 bool muse_ui_card_shown(void);
+/* A picture (display.draw_url) covers the face now. LVGL task. */
+bool muse_ui_image_shown(void);
+/* The face tile sits exactly in view: not sliding to or from another tile, which muse_ui_face_active only follows
+ * once the slide ends. LVGL task. */
+bool muse_ui_face_aligned(void);
 /* LVGL's frames stop reaching the panel (a board's renderer takes it; the caller holds the LVGL lock): the setup
  * prompt and the update card are disarmed and a touch down on Confirm is dropped, so a press made while they're
- * hidden never confirms them; each arms again only from a frame drawn once LVGL has the panel back. */
+ * hidden never confirms them; each arms again only from a frame drawn once LVGL has the panel back. The Stack-Chan's
+ * HOME controls are disarmed and its listening ends the same way. */
 void muse_ui_prompts_covered(void);
 #if CONFIG_LV_USE_SNAPSHOT
 /* Bench-only, from any task: select the touch tile without pretending a/s

@@ -44,6 +44,9 @@
 #include "muse_settings.h"
 #include "muse_motion.h"
 #include "muse_state.h"
+#if CONFIG_MUSE_HANDSFREE_VAD
+#include "muse_handsfree.h"
+#endif
 #include "muse_wakeword_glue.h"
 #include "muse_wifi.h"
 #include "muse_wdt.h"
@@ -417,7 +420,8 @@ void muse_voice_cancel_shutdown(void) { atomic_store(&s_shutdown, false); }
 /* A push-to-talk turn the bench guard held that never rose (ptt.minrise): nothing went. */
 #define CAPTION_NOTHING_HEARD "Didn't catch that"
 
-/* The Stack-Chan's owner calls have their own Mic (muse_call_mic_enabled). */
+/* The Stack-Chan's owner calls have their own Mic (muse_call_mic_enabled), with
+ * or without its home listening. */
 #define STACKCHAN_CALL_MIC (CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_LIVE_CALL)
 #if STACKCHAN_CALL_MIC
 /* In an owner call a press talks only over BLE with the call's Mic on, never
@@ -542,6 +546,9 @@ static void pre_get(size_t i, int16_t *out)
 /* Call after Muse plays anything: its own sound must not become pre-roll. */
 static void pre_reset(void)
 {
+#if CONFIG_MUSE_HANDSFREE_VAD
+    muse_handsfree_suspend();
+#endif
     s_pre_fill = 0;
     s_settle = SETTLE_CHUNKS;
 }
@@ -568,6 +575,9 @@ static void idle_capture(bool keep)
 {
     AT("idle mic read");
     if (muse_audio_read(s_chunk, MUSE_AUDIO_CHUNK) != ESP_OK) {
+#if CONFIG_MUSE_HANDSFREE_VAD
+        muse_handsfree_read_failed();
+#endif
         vTaskDelay(pdMS_TO_TICKS(20));
         return;
     }
@@ -575,11 +585,22 @@ static void idle_capture(bool keep)
         float db = muse_audio_dbfs(s_chunk, MUSE_AUDIO_CHUNK);
         s_monitor_db = db > s_monitor_db ? db : s_monitor_db * 0.9f + db * 0.1f;
     }
+#if CONFIG_MUSE_HANDSFREE_VAD
+    bool local_capture = !keep && muse_handsfree_capture_enabled();
+    if (local_capture) muse_handsfree_audio(s_chunk, MUSE_AUDIO_CHUNK);
+#endif
     if (s_settle > 0) {
         s_settle--;
+#if CONFIG_MUSE_HANDSFREE_VAD
+        if (!local_capture) muse_handsfree_suspend();
+#endif
         return;   /* Muse's own tail: not pre-roll, and not wake word input either */
     }
     muse_wakeword_on_audio(s_chunk, MUSE_AUDIO_CHUNK);   /* wake tap: copy and return */
+#if CONFIG_MUSE_HANDSFREE_VAD
+    if (keep) muse_handsfree_suspend();
+    else if (!local_capture) muse_handsfree_audio(s_chunk, MUSE_AUDIO_CHUNK);
+#endif
     if (keep) {
         pre_put();
     }
@@ -2697,6 +2718,36 @@ static void claim_turn(void)
 #define client_playing() false
 #endif
 
+/* An open call stream can be silent between replies. Only actual playout
+ * suppresses the opted-in speech gate; legacy PTT retains its old rule. */
+static bool client_echo_playing(void)
+{
+#if CONFIG_MUSE_HANDSFREE_VAD
+    if (muse_handsfree_capture_enabled()) return mg_voice_speaker_active();
+#endif
+    return client_playing();
+}
+
+#if CONFIG_MUSE_HANDSFREE_VAD
+/* A staged automatic take is ready: it goes unless a new press waits at the
+ * queue's head. A physical press stopped the take already, at the press
+ * (muse_handsfree_pressed); an edge that is no new press (a release, an old
+ * gesture's down) doesn't. True when the take was tried: the loop starts over. */
+static bool handsfree_send_ready(void)
+{
+    if (!muse_handsfree_ready()) return false;
+    muse_input_event_t head;
+    if (xQueuePeek(s_queue, &head, 0) == pdTRUE && head.type == MUSE_PTT_DOWN &&
+        (ev_synthetic(&head) || head.epoch == muse_input_call_epoch())) {
+        return false;   /* deciding that press preempts the take */
+    }
+    bool sent = muse_handsfree_send();
+    if (sent && !call_on()) face_show(FACE_THINKING);
+    pre_reset();
+    return true;
+}
+#endif
+
 /* While a toggled note records, the buttons treat talk as held: no menu or sleep (#297). */
 static void note_toggled(bool on)
 {
@@ -2715,6 +2766,9 @@ static void voice_task(void *arg)
     for (;;) {
         bool wake = false;
         AT("loop top");
+#if CONFIG_MUSE_HANDSFREE_VAD
+        muse_handsfree_poll();   /* revoke/clear before sleep, a client capture, or a physical turn */
+#endif
         atomic_store(&s_wifi_turn, false);   /* each Wi-Fi turn below sets it until it's done */
         barge_resume();   /* a press decided without a turn (a tap, no route, a waking tap): the reply resumes */
         /* This press came from the wake word glue. One that interrupted a
@@ -2729,6 +2783,9 @@ static void voice_task(void *arg)
             bool asleep = muse_state_asleep();
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
             if (mg_voice_capture_requested()) {
+#if CONFIG_MUSE_HANDSFREE_VAD
+                muse_handsfree_suspend();
+#endif
                 ESP_LOGI(TAG, "client capture: starting");
                 set_resting(false);
                 AT("client capture");
@@ -2817,8 +2874,8 @@ static void voice_task(void *arg)
                     muse_state_set_caption("%s", "");
                 }
             }
-            if (client_playing()) {
-                s_settle = SETTLE_CHUNKS;   /* the client's audio on the speaker isn't pre-roll */
+            if (client_echo_playing()) {
+                s_settle = SETTLE_CHUNKS;   /* actual playout (legacy: the open stream) isn't pre-roll */
             }
             /* A press goes first (a waking one too: it may only wake Muse). */
             muse_input_event_t next;
@@ -2840,6 +2897,11 @@ static void voice_task(void *arg)
             }
             /* The 20 ms read paces this loop. */
             idle_capture(false);
+#if CONFIG_MUSE_HANDSFREE_VAD
+            if (handsfree_send_ready()) {
+                continue;
+            }
+#endif
             if (xQueueReceive(s_queue, &ev, 0) != pdTRUE) {
                 continue;
             }
@@ -2858,6 +2920,11 @@ static void voice_task(void *arg)
             wake = ev.wake;
             synthetic = ev_synthetic(&ev);
         }
+#if CONFIG_MUSE_HANDSFREE_VAD
+        /* Every press being decided, one a reply handed over (pending_down)
+         * too: unsent automatic audio goes before the press's own turn. */
+        muse_handsfree_preempt();
+#endif
         s_barge_owed = true;   /* this press is being decided: its touch-down's pause is ours to end */
         bool ptt = muse_voice_ptt_enabled();
 #if CONFIG_MUSE_GADGET_BLE_AUDIO

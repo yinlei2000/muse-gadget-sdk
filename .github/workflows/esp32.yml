@@ -519,6 +519,11 @@ jobs:
           - board: muse-m5stack-stackchan-ble
             target: esp32s3
             overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-stackchan;devices/sdkconfig.muse-m5stack-stackchan-gadget;devices/sdkconfig.muse-m5stack-stackchan-ble"
+          # The Stack-Chan's gadget profile without HOME listening (CONFIG_MUSE_HANDSFREE_VAD off, the option's
+          # default): a CI build only, no board's profile.
+          - board: muse-m5stack-stackchan-gadget-no-listening
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-stackchan;devices/sdkconfig.muse-m5stack-stackchan-gadget;devices/sdkconfig.muse-m5stack-stackchan-no-listening"
           # The Stack-Chan's BLE-only profile without incoming video (CONFIG_MUSE_VIDEO off, which Kconfig allows):
           # its display and checked touch still go through the board's panel bridge. A CI build only.
           - board: muse-m5stack-stackchan-ble-no-video

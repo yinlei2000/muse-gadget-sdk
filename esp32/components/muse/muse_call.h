@@ -82,7 +82,7 @@ bool muse_call_owner_active(void);
 bool muse_call_active(void);
 /* Local phase/context epoch: advances before each call-context transition. */
 uint32_t muse_call_generation(void);
-/* Stack-Chan call-only microphone consent.
+/* Stack-Chan call-only microphone consent, independent of HOME listening.
  * Enabled by default in a new owner call (asked/connecting/live); false outside
  * owner calls. The getter is nonblocking for voice/outbox admission predicates.
  * A real local touch may change it only in the expected call generation. A
@@ -99,6 +99,15 @@ bool muse_call_controls_at(int x, int y);
  * Stack-Chan's BLE profiles: while the call's video draws over the card, the card is hidden under it and can't be
  * confirmed there (it arms again only from a frame that shows it), and Mic and End stay on the video. */
 void muse_call_card(bool up);
+/* Built with CONFIG_MUSE_HANDSFREE_VAD (the Stack-Chan's listening) only, where they are defined. Automatic call
+ * capture pauses while a card is up and Mic and End aren't on show over it: the call's video hides a card it draws
+ * over, but only a whole picture of the call presented with its control overlay drawn on it counts as showing them
+ * (until one is on the panel, the card can still be there). Nonblocking, any task. */
+bool muse_call_card_pauses_capture(void);
+/* LVGL has the panel again (the Stack-Chan's panel bridge: video gave it back, or a power-off that failed handed the
+ * display back), before its first frame: a card up now takes Mic and End's place, and automatic call capture ends the
+ * take it has under way. */
+void muse_call_panel_back(void);
 /* A call ended less than ms ago (none on now). A client capture that
  * starts in that window belongs to the call (the app's codec switch back),
  * never a talk turn. */

@@ -22,6 +22,10 @@
 #include "muse_touch.h"
 #include "muse_turn_dot.h"
 #include "sdkconfig.h"
+#if CONFIG_MUSE_HANDSFREE_VAD
+#include "muse_stackchan_controls.h"
+#include "muse_handsfree.h"
+#endif
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
 #include "mg_ble.h"
 #include "muse_local_press.h"   /* the update prompt's Confirm */
@@ -471,6 +475,11 @@ static void sync_card(void)
 {
     bool card = (s_pair && !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN)) || muse_passcode_ui_covering();
     atomic_store(&s_card_shown, card);
+#if CONFIG_MUSE_HANDSFREE_VAD
+    if (card) {
+        muse_handsfree_visible(false);   /* the card covers HOME from now: its listening ends here */
+    }
+#endif
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     muse_subs_card(card);
     muse_call_card(card);
@@ -1106,6 +1115,7 @@ static void invalidate_muse(void)
 
 static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color);
 
+#if !CONFIG_MUSE_HANDSFREE_VAD || CONFIG_MUSE_WAKEWORD_ENABLE   /* the face's mic icon, or the listen icon */
 /* A microphone from primitives: LVGL's symbol font has none. */
 static lv_obj_t *make_mic(lv_obj_t *parent, int size)
 {
@@ -1145,6 +1155,7 @@ static lv_obj_t *make_mic(lv_obj_t *parent, int size)
     lv_obj_align(base, LV_ALIGN_TOP_MID, 0, size * 7 / 8);
     return box;
 }
+#endif
 
 static void color_mic(lv_obj_t *icon, uint32_t color)
 {
@@ -1161,6 +1172,7 @@ static void set_mic_color(uint32_t color)
     color_mic(s_mic_icon, color);   /* legacy face icon only */
 }
 
+#if !CONFIG_MUSE_HANDSFREE_VAD   /* the Stack-Chan's HOME controls take the face's buttons' place (build_screen) */
 static void on_touch_mic(lv_event_t *e)
 {
     switch (lv_event_get_code(e)) {
@@ -1213,6 +1225,7 @@ static void build_button_icons(lv_obj_t *face)
     lv_label_set_text(s_aux_icon, muse_board->touch ? LV_SYMBOL_POWER : LV_SYMBOL_LIST);
     lv_obj_align(s_aux_icon, a->align, a->x, a->y);
 }
+#endif
 
 static void on_canvas_clicked(lv_event_t *e)
 {
@@ -2244,7 +2257,11 @@ static void build_screen(void)
         lv_obj_move_foreground(s_ring);
     }
     if (!s_home) {
+#if CONFIG_MUSE_HANDSFREE_VAD
+        muse_stackchan_controls_build(face);
+#else
         build_button_icons(face);   /* the home has its own buttons; rim hints stay (build_overlays) */
+#endif
     }
 
     /* Status line: connectivity icons + power. */
@@ -4093,12 +4110,25 @@ bool muse_ui_card_shown(void)
     return atomic_load(&s_card_shown);
 }
 
+bool muse_ui_image_shown(void)
+{
+    return s_image_dsc.data && s_image && !lv_obj_has_flag(s_image, LV_OBJ_FLAG_HIDDEN);
+}
+
+bool muse_ui_face_aligned(void)
+{
+    return !s_tv || lv_obj_get_scroll_x(s_tv) == lv_obj_get_x(s_face);
+}
+
 void muse_ui_prompts_covered(void)
 {
     /* The caller holds the LVGL lock, so LVGL's tick isn't running: its prompt state is ours here. */
     prompt_hidden();
     ask_hidden();
     s_ok_down = false;   /* a touch down on Confirm before the panel was taken confirms nothing at its lift */
+#if CONFIG_MUSE_HANDSFREE_VAD
+    muse_stackchan_controls_covered();   /* HOME too, though no refresh or tick saw the cover */
+#endif
 }
 
 #if LV_USE_SNAPSHOT
@@ -4278,6 +4308,9 @@ static void frame_tick_body(void)
     notify_sync();
 #endif
     face_bg_sync();
+#if CONFIG_MUSE_HANDSFREE_VAD
+    muse_stackchan_controls_tick();
+#endif
     volume_hint_sync();
     s_avatar_up = false;   /* until this frame gets to drawing Muse */
     float mode_t;

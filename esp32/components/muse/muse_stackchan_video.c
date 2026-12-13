@@ -11,6 +11,9 @@
 #include "muse_restart.h"
 #include "muse_touch.h"
 #include "muse_ui.h"   /* muse_ui_prompts_covered */
+#if CONFIG_MUSE_HANDSFREE_VAD
+#include "muse_call.h"   /* muse_call_panel_back */
+#endif
 #include "muse_board_win.h"   /* muse_display_fault */
 #include "bsp/display.h"
 #include "esp_lcd_touch.h"
@@ -292,6 +295,9 @@ bool muse_lvgl_hold(muse_lvgl_holder_t who, bool hold)
             s_stopped = false;
             portEXIT_CRITICAL(&s_mux);
             atomic_fetch_add(&s_panel_epoch, 1);   /* before LVGL reads again: a press it kept from before is spent */
+#if CONFIG_MUSE_HANDSFREE_VAD
+            muse_call_panel_back();   /* before LVGL draws again: a card up now takes Mic and End's place */
+#endif
             esp_err_t resumed = lvgl_port_resume();
             if (resumed == ESP_OK) lv_obj_invalidate(lv_screen_active());
             lvgl_port_unlock();

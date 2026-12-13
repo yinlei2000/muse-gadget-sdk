@@ -16,9 +16,9 @@ limitations under the License.
 
 # Stack-Chan BLE firmware: memory and storage footprint
 
-This is the static footprint of a `stackchan-ble` build of this tree, with ESP-IDF 6.0.3, measured from its ELF and link map. It shows what the build reserves, not what is free at runtime. The runtime figures at the end were measured on the device with a `stackchan-ble` build that also has HOME listening (a later change in this series), which adds 8,528 B of flash code (a 27th PSRAM code page) and 308 B of internal static memory; they are kept apart from the static ones.
+This is the static footprint of a `stackchan-ble` build of this tree, with ESP-IDF 6.0.3, measured from its ELF and link map. It shows what the build reserves, not what is free at runtime. The runtime figures at the end were measured on the device with a `stackchan-ble` build of this tree's code; they are kept apart from the static ones.
 
-- **Image:** profile `muse-m5stack-stackchan-ble` (base + Muse + Stack-Chan + gadget + BLE-only overlays), built from this tree. ESP32-S3, 16 MB flash, 8 MB quad PSRAM.
+- **Image:** profile `muse-m5stack-stackchan-ble` (base + Muse + Stack-Chan + gadget + BLE-only overlays), built from this tree, HOME listening on. ESP32-S3, 16 MB flash, 8 MB quad PSRAM.
 - **Tools:** ESP-IDF v6.0.3, `esp_idf_size` 2.3.2 on the link map, and `xtensa-esp32s3-elf-objdump`/`nm` (binutils 2.45) on the ELF. The partition table was decoded from the built binary. The memory windows come from the ESP-IDF linker script, heap layout and PSRAM sources the build used.
 
 Units: B = bytes, KiB = 1024 B, MiB = 1024 KiB.
@@ -27,7 +27,7 @@ Units: B = bytes, KiB = 1024 B, MiB = 1024 KiB.
 
 **The app** is 2,428,928 B (2,372 KiB): the signed image, of which 4,096 B is the signature block.
 - **Active slot:** 4 MiB (4,194,304 B). **1,765,376 B (1,724 KiB, 42.1 %) of the slot remains**; the app uses 57.9 %.
-- **Content:** code 1,702,940 B and read-only data 565,228 B.
+- **Content:** code 1,711,468 B and read-only data 566,316 B.
 
 | Offset | Region | Size | What it is |
 |---|---|---|---|
@@ -63,17 +63,17 @@ The caches are not available to software.
 
 | Static use | Bytes |
 |---|---|
-| IRAM code (vectors 1,028 + `.iram0.text` 99,823 + 269 B end-of-code prefetch padding) | 101,120 |
+| IRAM code (vectors 1,028 + `.iram0.text` 99,859 + 233 B end-of-code prefetch padding) | 101,120 |
 | `.dram0.data` | 22,926 |
 | `.noinit` | 2 |
-| `.dram0.bss` | 25,920 |
-| **Total** (static image ends at `0x3FCAC9D0`, where the heap starts) | **149,968 (43.9 %)** |
-| **Remaining in the window** | **191,792 (187.3 KiB)** |
+| `.dram0.bss` | 26,192 |
+| **Total** (static image ends at `0x3FCACAE0`, where the heap starts) | **150,240 (44.0 %)** |
+| **Remaining in the window** | **191,520 (187.0 KiB)** |
 
-`esp_idf_size` reports 149,697 used and 192,063 remaining (IRAM 100,851 B, DRAM 48,846 B) because it leaves out the 269 B padding and the 2 B `.noinit`.
+`esp_idf_size` reports 150,005 used and 191,755 remaining (IRAM 100,887 B, DRAM 49,118 B) because it leaves out the 233 B padding and the 2 B `.noinit`.
 
-**Heap ceiling (address-range upper bound, not a free figure): 284,184 B.**
-- The heap allocator gets the whole 416 KiB shared region minus the static image: 276,016 B. That includes:
+**Heap ceiling (address-range upper bound, not a free figure): 283,912 B.**
+- The heap allocator gets the whole 416 KiB shared region minus the static image: 275,744 B. That includes:
   - the part past the linker window;
   - 26,864 B of ROM-reserved space that is recycled once the app starts.
 - RTC FAST memory adds 8,168 B (`CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP=y`).
@@ -86,14 +86,14 @@ The board has 8 MB of quad PSRAM; the profile selects quad mode and the size is 
 
 | PSRAM use | Bytes |
 |---|---|
-| Code copy: 26 pages (code is 1,702,940 B) | 1,703,936 |
-| Read-only data copy: 9 pages (data is 565,228 B) | 589,824 |
-| Read-only data page tail, given back to the heap | −24,564 |
-| External static `.bss` (`CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY`) | 67,496 |
-| **Static PSRAM use** | **2,336,692 (2.23 MiB)** |
-| **Remaining of a nominal 8 MiB** (upper bound for the PSRAM heap) | **6,051,916 (5.77 MiB)** |
+| Code copy: 27 pages (code is 1,711,468 B) | 1,769,472 |
+| Read-only data copy: 9 pages (data is 566,316 B) | 589,824 |
+| Read-only data page tail, given back to the heap | −23,476 |
+| External static `.bss` (`CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY`) | 67,488 |
+| **Static PSRAM use** | **2,403,308 (2.29 MiB)** |
+| **Remaining of a nominal 8 MiB** (upper bound for the PSRAM heap) | **5,985,300 (5.71 MiB)** |
 
-The 964 B tail of the code's last page is not given back on the ESP32-S3: ESP-IDF adds it to the heap only on chips whose data and instruction buses share one address space.
+The 57,972 B tail of the code's last page is not given back on the ESP32-S3: ESP-IDF adds it to the heap only on chips whose data and instruction buses share one address space.
 
 ## RTC memory
 - **RTC SLOW:** 1,248 of 8,192 B static.
@@ -101,7 +101,7 @@ The 964 B tail of the code's last page is not given back on the ESP32-S3: ESP-ID
 
 ## Runtime, measured on the device
 
-Measured on the device with a `stackchan-ble` build that also has HOME listening (a later change in this series), BLE-only, connected to the Muse app:
+Measured on the device with a `stackchan-ble` build of this tree's code, BLE-only, connected to the Muse app:
 
 | Runtime measure | Result |
 |---|---|

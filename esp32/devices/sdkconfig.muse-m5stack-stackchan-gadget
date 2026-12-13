@@ -19,7 +19,11 @@
 # A client taking push-to-talk gets SBC/LC3 over BLE; otherwise turns use
 # Wi-Fi. Token-only setup can skip Wi-Fi. No catalog product code is invented.
 CONFIG_MUSE_GADGET_BLE_AUDIO=y
-CONFIG_MUSE_DEVICE_GUIDE="devices/guides/m5stack-stackchan-ble.md"
+CONFIG_MUSE_DEVICE_GUIDE="devices/guides/m5stack-stackchan-ble-listening.md"
+# HOME listening needs a visible real-touch opt-in and starts off; owner-call
+# capture is separate. The guide above covers its HOME controls; the
+# no-listening overlay goes back to devices/guides/m5stack-stackchan-ble.md.
+CONFIG_MUSE_HANDSFREE_VAD=y
 CONFIG_MUSE_GADGET_BLE_LIVE_CALL=y
 # Incoming SDK call video; keep Wi-Fi/identity/power/audio policy unchanged.
 CONFIG_MUSE_VIDEO=y

@@ -62,6 +62,9 @@
 #if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
 #include "muse_stackchan_call_hud.h"
 #endif
+#if CONFIG_MUSE_HANDSFREE_VAD
+#include "muse_handsfree.h"
+#endif
 #if CONFIG_MUSE_VIDEO
 #include "muse_mic_ring.h"
 #include "muse_video.h"
@@ -849,6 +852,40 @@ static uint32_t stackchan_hud_epoch(void)
     return e ? e : 1;
 }
 #endif
+#endif
+
+#if CONFIG_MUSE_HANDSFREE_VAD
+/* Automatic call capture's card test (muse_call.h). Unlike the HUD's above, video holding the panel isn't enough:
+ * Mic and End count as shown over the card only on a whole picture of the call presented with its control overlay
+ * drawn on it (muse_video_call_shown_overlay), all of their row inside it. Until one is on the panel, the panel holds
+ * the card or a stream that isn't the call's. Nonblocking, any task. */
+bool muse_call_card_pauses_capture(void)
+{
+    if (!s_card) return false;
+#if CONFIG_MUSE_VIDEO
+    muse_board_win_t win;
+    int end = muse_stackchan_call_end_x(muse_board->width) + MUSE_STACKCHAN_CALL_END_SIZE;
+    if (muse_video_drawing() && muse_video_call_shown_overlay(NULL, &win) && win.x <= MUSE_STACKCHAN_CALL_MIC_X &&
+        win.y <= MUSE_STACKCHAN_CALL_MIC_Y && win.x + win.w >= end &&
+        win.y + win.h >= MUSE_STACKCHAN_CALL_MIC_Y + MUSE_STACKCHAN_CALL_MIC_SIZE) {
+        return false;
+    }
+#endif
+    return true;
+}
+
+/* A card may have just taken Mic and End's place: it came up over the call's own view, or LVGL got the panel back
+ * with it up. If it has, automatic call capture ends the take it has under way there and then, so a card that goes
+ * again before the voice task looks still ends it, and listening resumes with a fresh take. */
+static void stackchan_card_check(void)
+{
+    if (call_phase() != MUSE_CALL_NONE && muse_call_card_pauses_capture()) muse_handsfree_call_covered();
+}
+
+void muse_call_panel_back(void)
+{
+    stackchan_card_check();
+}
 #endif
 
 bool muse_call_mic_enabled(void)
@@ -1886,6 +1923,9 @@ void muse_call_card(bool up)
     s_card = up;
 #if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
     s_card_seq = s_card_seq + 1;
+#endif
+#if CONFIG_MUSE_HANDSFREE_VAD
+    if (up) stackchan_card_check();
 #endif
     if (up) {
         s_controls_until_us = 0;   /* they come back with the next tap */

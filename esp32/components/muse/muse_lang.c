@@ -122,8 +122,15 @@ static const muse_lang_entry_t MESSAGES[] = {
     { "Phone setup off", "Đã tắt cài đặt qua điện thoại" },
     { "Resetting...", "Đang đặt lại..." },
     { "RESTARTING...", "Đang khởi động lại..." },
-    /* The Stack-Chan's call microphone */
+    /* The Stack-Chan's HOME listening and call microphone */
+    { "Listening on", "Đã bật nghe" },
+    { "Listening off", "Đã tắt nghe" },
+    { "Muse app: connect, push-to-talk on", "Kết nối app Muse, bật push-to-talk" },
+    { "Listening unavailable: memory", "Không nghe được: thiếu bộ nhớ" },
+    { "Listening: reply timeout, tap again", "Nghe: hết giờ chờ, chạm lại" },
+    { "Listening: couldn't send", "Nghe: không gửi được" },
     { "Call microphone is off", "Mic cuộc gọi đang tắt" },
+    { "Open Muse app for calls", "Mở app Muse để gọi" },
 };
 
 /* The button menu (muse_menu.c) and the pairing card (muse_ui.c): sentence
@@ -215,6 +222,14 @@ static const muse_lang_entry_t MENU[] = {
     { "Pair with Muse", "Ghép nối với Muse" },
     { "Confirm", "Xác nhận" },
     { "Tap Confirm to pair", "Chạm Xác nhận để ghép nối" },
+    /* The Stack-Chan's HOME and call controls: short, under their icons. On and Off are the entries above. Their
+     * Talk (speech heard now) and End (the call) have keys of their own: the menus' words of that spelling are
+     * left as they are. */
+    { "Wait", "Chờ" },
+    { "Send", "Gửi" },
+    { "Call", "Gọi" },
+    { "HOME Talk", "Nói" },
+    { "HOME End", "Kết thúc" },
 };
 
 #elif CONFIG_MUSE_UI_LANG_PT_BR
@@ -313,8 +328,15 @@ static const muse_lang_entry_t MESSAGES[] = {
     { "Phone setup off", "CONFIG. PELO CELULAR DESLIGADA" },
     { "Resetting...", "REDEFININDO..." },
     { "RESTARTING...", "REINICIANDO..." },
-    /* The Stack-Chan's call microphone */
+    /* The Stack-Chan's HOME listening and call microphone */
+    { "Listening on", "ESCUTA LIGADA" },
+    { "Listening off", "ESCUTA DESLIGADA" },
+    { "Muse app: connect, push-to-talk on", "CONECTE O APP, LIGUE O PUSH-TO-TALK" },
+    { "Listening unavailable: memory", "ESCUTA INDISPONÍVEL: MEMÓRIA" },
+    { "Listening: reply timeout, tap again", "ESCUTA: SEM RESPOSTA, TOQUE DE NOVO" },
+    { "Listening: couldn't send", "ESCUTA: NÃO DEU PARA ENVIAR" },
     { "Call microphone is off", "MICROFONE DA CHAMADA DESLIGADO" },
+    { "Open Muse app for calls", "ABRA O APP MUSE PARA LIGAR" },
 };
 
 /* The button menu (muse_menu.c), the pairing card (muse_ui.c), the latest
@@ -527,6 +549,14 @@ static const muse_lang_entry_t MENU[] = {
     { "Also kept awake by: %s", "Também acordado por: %s" },
     { LV_SYMBOL_POWER "  Power off", LV_SYMBOL_POWER "  Desligar" },
     { "Restart", "Reiniciar" },
+    /* The Stack-Chan's HOME and call controls: short, under their icons. On and Off are the entries above. Their
+     * Talk (speech heard now) and End (the call) have keys of their own: the menus' words of that spelling are
+     * left as they are. */
+    { "Wait", "Espera" },
+    { "Send", "Envio" },
+    { "Call", "Ligar" },
+    { "HOME Talk", "Fala" },
+    { "HOME End", "Encerrar" },
 };
 #endif /* language tables */
 

@@ -181,8 +181,13 @@ static void muse_display_fault(void){display_faults++;}
 /* The prompts' showings dropped as LVGL's frames stop reaching the panel (muse_ui.c's state: the LVGL lock held). */
 static int prompts_covered;
 static void muse_ui_prompts_covered(void){assert(locked_depth>0);prompts_covered++;}
+/* The word to the call that LVGL has the panel again (muse_call.c), defined with the cases. */
+static void muse_call_panel_back(void);
 '''
 CASES = r'''
+/* Each word: under LVGL's lock with the bridge open again, and before LVGL resumes (resumes then). */
+static unsigned panel_backs,resumes_at_back;
+static void muse_call_panel_back(void){assert(locked_depth>0&&!s_paused&&!s_stopped);panel_backs++;resumes_at_back=resumes;}
 static bool video_buffer(const void *p){return s_pixels&&(const uint8_t*)p>=s_pixels&&(const uint8_t*)p<s_pixels+10240;}
 static unsigned fills;
 static void fill_rows(uint8_t*p,int stride,int row,int rows,void*ctx){(void)ctx;fills++;assert(((uintptr_t)p&15)==0);for(unsigned i=0;i<npending;i++)assert(pending[i].pixels!=p);if(npending)filled_while_pending++;memset(p,row+1,(size_t)stride*rows);}
@@ -219,7 +224,8 @@ int main(int argc,char**argv){assert(argc==2);bsp_display_cfg_t c={.buffer_size=
   /* Nothing queued (tx_param is polled after draining): LVGL's buffer goes straight back. */
   assert(ready==1&&!npending&&!draws&&s_wire==WIRE_IDLE&&!s_broken&&!restarts);}
 #if CONFIG_MUSE_VIDEO
- else if(!strcmp(argv[1],"holders")){muse_lvgl_hold(MUSE_LVGL_HOLD_VIDEO,true);assert(muse_stackchan_panel_epoch()==1);muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN,true);muse_stackchan_video_frame(0,0,2,2,8,fill_rows,NULL);assert(!draws&&failed==1);muse_lvgl_hold(MUSE_LVGL_HOLD_VIDEO,false);assert(!resumes&&s_stopped&&muse_stackchan_panel_epoch()==1);muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN,false);assert(resumes==1);
+ else if(!strcmp(argv[1],"holders")){muse_lvgl_hold(MUSE_LVGL_HOLD_VIDEO,true);assert(muse_stackchan_panel_epoch()==1);muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN,true);muse_stackchan_video_frame(0,0,2,2,8,fill_rows,NULL);assert(!draws&&failed==1);muse_lvgl_hold(MUSE_LVGL_HOLD_VIDEO,false);assert(!resumes&&s_stopped&&muse_stackchan_panel_epoch()==1&&!panel_backs);muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN,false);assert(resumes==1);
+  assert(panel_backs==1&&!resumes_at_back);   /* the call hears of it once, before LVGL draws again */
   assert(prompts_covered==1);   /* once, as LVGL's frames stopped reaching the panel; nothing at the resume */
   assert(muse_stackchan_panel_epoch()==2);   /* moved as the panel left LVGL and as it came back: a press kept is spent */
   muse_lvgl_hold(MUSE_LVGL_HOLD_VIDEO,true);assert(prompts_covered==2);}
@@ -316,8 +322,10 @@ class VideoBridge(unittest.TestCase):
         source = "\n".join(line for line in source.splitlines() if not line.startswith("#include"))
         (d / "h.c").write_text(FAKES + touch_report() + source + CASES)
         cls.exe = {}
-        # With video, and a BLE audio build without it (sdkconfig.h leaves the option undefined).
-        for video, defines in ((True, ["-DCONFIG_MUSE_VIDEO=1"]), (False, [])):
+        # With video, and a BLE audio build without it (sdkconfig.h leaves the option undefined); both with listening,
+        # whose call capture hears of each handback.
+        for video, defines in ((True, ["-DCONFIG_MUSE_VIDEO=1", "-DCONFIG_MUSE_HANDSFREE_VAD=1"]),
+                               (False, ["-DCONFIG_MUSE_HANDSFREE_VAD=1"])):
             exe = d / ("video" if video else "no_video")
             result = subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=gnu11", "-Wall", "-Wextra",
                                      "-Werror", "-Wno-unused-function", *defines,

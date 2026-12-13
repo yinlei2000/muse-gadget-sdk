@@ -67,6 +67,10 @@
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
 #include "muse_call.h"
 #endif
+#if CONFIG_MUSE_HANDSFREE_VAD
+#include "esp_attr.h"
+#include "muse_handsfree.h"
+#endif
 
 #define TAG "stackchan"
 
@@ -602,6 +606,9 @@ static bool stackchan_conversation_quiet(void)
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     quiet = muse_call_owner_active();
 #endif
+#if CONFIG_MUSE_HANDSFREE_VAD
+    quiet = quiet || muse_handsfree_enabled();
+#endif
     return quiet;
 }
 
@@ -610,8 +617,8 @@ static void stackchan_motion_task(void *arg)
     (void)arg;
     ESP_LOGI(TAG, "Stack-Chan motion & LED task started (power-save enabled)");
 
-    /* Center only on an ordinary awake startup, never late into a call or
-     * shutdown that began while the 300 ms elapsed. */
+    /* Center only on an ordinary awake startup, never late into a call,
+     * hands-free opt-in or shutdown that began while the 300 ms elapsed. */
     vTaskDelay(pdMS_TO_TICKS(300));
     bool torque_active = false;
     bool quiet = false;   /* controller torque may survive an ESP reset: not established yet */
@@ -668,10 +675,11 @@ static void stackchan_motion_task(void *arg)
             }
             continue;
         }
-        /* Call ownership overrides all idle, listening/thinking/speaking
-         * goals. Never center on call entry. The torque-off is sent again
-         * each loop until it goes out, unless the servos' power is off
-         * (s_base_off). */
+        /* Call ownership and hands-free opt-in both override all idle,
+         * listening/thinking/speaking goals. Never center on call entry. The
+         * microphone counts the head as quiet only once the torque-off went
+         * out (sent again each loop until it does) or the servos' power is
+         * off (s_base_off). */
         if (stackchan_conversation_quiet()) {
             if (!quiet_sent) {
                 quiet_sent = s_base_off || servos_quiet();
@@ -680,9 +688,15 @@ static void stackchan_motion_task(void *arg)
                 quiet = true;
             }
             idle_settle_ticks = 0;
+#if CONFIG_MUSE_HANDSFREE_VAD
+            muse_handsfree_motion_quiet(quiet_sent);
+#endif
             continue;
         }
         quiet_sent = false;
+#if CONFIG_MUSE_HANDSFREE_VAD
+        muse_handsfree_motion_quiet(false);
+#endif
         bool woke = quiet;   /* as on a mode change: the mode takes torque back */
         quiet = false;
         float level = muse_state_level();
@@ -1225,8 +1239,10 @@ static esp_err_t init(void)
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     if (!s_motion_task || !s_servos_ready) {
         /* Nothing writes the servo bus this boot: the servos' power goes, as
-         * in SAFE (a missing base has none). The head counts as quiet only
-         * once that reads back off. */
+         * in SAFE. The head counts as quiet once that reads back off, or when
+         * no base answers its probe within the readiness window: no reply is
+         * taken as no base. That is an assumption, not a reading or an
+         * interlock: a base that never answers looks the same. */
         esp_err_t off = base_power_off();
         s_base_off = off == ESP_OK || off == ESP_ERR_NOT_FOUND;
         if (!s_base_off) {
@@ -1234,6 +1250,9 @@ static esp_err_t init(void)
                      esp_err_to_name(off));
         }
     }
+#endif
+#if CONFIG_MUSE_HANDSFREE_VAD
+    muse_handsfree_motion_quiet(!s_motion_task && s_base_off);   /* the motion task says so once it runs */
 #endif
 
     return ESP_OK;
@@ -1328,6 +1347,18 @@ static void set_brightness(int pct)
     }
 }
 
+#if CONFIG_MUSE_GADGET_BLE_AUDIO && CONFIG_MUSE_HANDSFREE_VAD
+/* The mic's DMA queue was full: its oldest buffer, which no read took, is gone. */
+static bool IRAM_ATTR mic_overflow(i2s_chan_handle_t handle, i2s_event_data_t *event, void *ctx)
+{
+    (void)handle;
+    (void)event;
+    (void)ctx;
+    muse_handsfree_mic_gap();
+    return false;
+}
+#endif
+
 static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t *mic)
 {
     const i2s_std_config_t cfg = {
@@ -1364,6 +1395,12 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
     ESP_GOTO_ON_ERROR(i2s_new_channel(&chan, &tx, &rx), err, TAG, "i2s channels");
     ESP_GOTO_ON_ERROR(i2s_channel_init_std_mode(tx, &cfg), err, TAG, "i2s tx");
     ESP_GOTO_ON_ERROR(i2s_channel_init_std_mode(rx, &cfg), err, TAG, "i2s rx");
+#if CONFIG_MUSE_HANDSFREE_VAD
+    /* The driver reports dropped mic audio only here; hands-free counts it as
+     * a gap (ESP-IDF takes callbacks only before enable). */
+    const i2s_event_callbacks_t mic_cbs = { .on_recv_q_ovf = mic_overflow };
+    ESP_GOTO_ON_ERROR(i2s_channel_register_event_callback(rx, &mic_cbs, NULL), err, TAG, "mic overflow");
+#endif
     ESP_GOTO_ON_ERROR(muse_audio_attach_tx(tx), err, TAG, "speaker clear");
     attached = true;
     ESP_GOTO_ON_ERROR(i2s_channel_enable(tx), err, TAG, "i2s tx on");

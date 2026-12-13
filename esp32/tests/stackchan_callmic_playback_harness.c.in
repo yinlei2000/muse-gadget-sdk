@@ -1,0 +1,278 @@
+/* Copyright (c) Meta Platforms, Inc. and affiliates.
+ * SPDX-License-Identifier: Apache-2.0
+ * Synthetic native integration of production idle/HFs/energy bodies.
+ * Fake hardware supplies only deterministic tones; no files/media/transport.
+ */
+#include <assert.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "mg_codec.h"
+#include "mg_play.h"
+#include "mg_speaker_energy.h"
+#include "muse_handsfree.h"
+#include "mgcommands.h"
+
+#define MALLOC_CAP_SPIRAM 1
+#define MALLOC_CAP_8BIT 2
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define MUSE_AUDIO_CHUNK 320
+#define pdMS_TO_TICKS(n) (n)
+#define AT(where) ((void)(where))
+#define IRAM_ATTR
+#define ESP_LOGI(tag,...) do { (void)(tag); if(0)fprintf(stderr,__VA_ARGS__); } while(0)
+#define ESP_LOGW ESP_LOGI
+#define ESP_LOGE ESP_LOGI
+
+typedef enum {MUSE_MODE_IDLE,MUSE_MODE_LISTENING,MUSE_MODE_SPEAKING,MUSE_MODE_THINKING,MUSE_MODE_OFF} muse_mode_t;
+typedef enum {MUSE_CALL_NONE,MUSE_CALL_ASKED,MUSE_CALL_CONNECTING,MUSE_CALL_LIVE} muse_call_phase_t;
+static int64_t now_us=1000000;
+static bool call_on=true,call_owner=true,call_muted,asleep,locked,proof_ready=true;
+static uint32_t call_generation=3,lease=7;
+static muse_mode_t mode=MUSE_MODE_SPEAKING;
+static bool ring,own_turn,mic_failure,speaker_failure,stack_ready=true;
+static unsigned allocations,sends,reads,wake_frames,write_count;
+static int mic_amplitude;
+static size_t sent_frames;
+static uint64_t sent_energy;
+static unsigned speaker_volume=90;
+static uint32_t hardware_depth_us=30000;
+static int64_t esp_timer_get_time(void){return now_us;}
+static void vTaskDelay(unsigned n){now_us+=(int64_t)n*1000;}
+/* The player task: this harness's one writer. */
+typedef void *TaskHandle_t;
+static TaskHandle_t xTaskGetCurrentTaskHandle(void){return (TaskHandle_t)1;}
+static bool muse_state_asleep(void){return asleep;}
+static bool muse_passcode_locked(void){return locked;}
+static bool muse_call_active(void){return call_on;}
+static bool muse_call_owner_active(void){return call_on&&call_owner;}
+static bool muse_call_mic_enabled(void){return call_on&&call_owner&&!call_muted;}
+static uint32_t muse_call_generation(void){return call_generation;}
+static muse_call_phase_t muse_call_phase(int *n){(void)n;return call_on?MUSE_CALL_LIVE:MUSE_CALL_NONE;}
+static bool muse_call_card_pauses_capture(void){return false;}   /* no card over the call's Mic and End here */
+static muse_mode_t muse_state_mode(float *n){(void)n;return mode;}
+static void muse_state_set_mode(muse_mode_t m){mode=m;}
+static void muse_state_set_level(float x){(void)x;}
+static void muse_state_set_own_turn(bool x){own_turn=x;}
+static void muse_state_set_hint(const char *x){(void)x;}
+static void muse_mic_ring_set(bool x){ring=x;}
+static size_t heap_caps_get_free_size(unsigned x){(void)x;return 2*1024*1024;}
+static size_t heap_caps_get_largest_free_block(unsigned x){(void)x;return 2*1024*1024;}
+static void *heap_caps_malloc(size_t n,unsigned x){(void)x;void *p=malloc(n);if(p)++allocations;return p;}
+static void hf_free(void *p){if(p){assert(allocations);--allocations;free(p);}}
+static uint32_t mg_voice_handsfree_lease(void){return proof_ready?lease:0;}
+static uint32_t mg_voice_call_capture_lease(void){return proof_ready&&call_on&&call_owner?lease:0;}
+static void mg_voice_handsfree_cancel(bool(*owner)(uint32_t),uint32_t gen){assert(owner);(void)gen;}
+/* What lands while the staged take is being sent: the input task's press, or a reply's first piece. */
+static void (*during_send)(void);
+static bool mg_voice_handsfree_send(const int16_t *pcm,size_t n,uint32_t l,bool(*valid)(uint32_t),uint32_t gen)
+{
+    assert(pcm&&n&&l==lease);
+    if(during_send){during_send();during_send=NULL;}   /* before the next slice's check */
+    if(!valid(gen))return false;
+    ++sends;sent_frames=n;sent_energy=muse_hf_energy(pcm,n);assert(sent_energy>0);return true;
+}
+
+/* The real voice readers operate on the real mg_play state below. */
+static mg_play_t play;
+typedef struct {struct {mg_play_t *play;} cfg;} mg_proto_t;
+static mg_proto_t proto={.cfg={.play=&play}};
+static bool mg_active(void){return stack_ready;}
+static void mg_lock(void){}
+static void mg_unlock(void){}
+static mg_proto_t *mg_proto_get(void){return &proto;}
+bool mg_ble_speaker_active(void);
+bool mg_voice_speaker_active(void);
+static bool mg_voice_playing(void){return mg_play_active(&play);}
+#define client_playing() mg_voice_playing()
+static _Atomic int64_t s_speaker_until_us;
+static _Atomic(TaskHandle_t) s_speaker_writer;
+static volatile bool s_speaker_noted;
+static bool s_ready=true;
+static bool write_pcm(const int16_t *pcm,size_t n)
+{assert(pcm&&n);++write_count;return !speaker_failure;}
+static int volume_now(void){return (int)speaker_volume;}
+static uint32_t depth_now(void){return hardware_depth_us;}
+static struct {bool(*speaker_write)(const int16_t*,size_t);int(*speaker_volume)(void);uint32_t(*speaker_depth_us)(void);} s_platform={write_pcm,volume_now,depth_now};
+@BLE@
+@WRAPPERS@
+
+/* The actual controller owns its own static audio, separate from idle pre-roll. */
+#define free(p) hf_free(p)
+@HF@
+#undef free
+
+static int16_t s_chunk[MUSE_AUDIO_CHUNK];
+static int s_settle;
+static size_t voice_pre_fill;
+static bool s_monitor;
+static float s_monitor_db;
+static int muse_audio_read(int16_t *pcm,size_t n)
+{
+    assert(n==MUSE_AUDIO_CHUNK);++reads;now_us+=20000;
+    if(mic_failure)return ESP_FAIL;
+    for(size_t i=0;i<n;++i)pcm[i]=(int16_t)(mic_amplitude*sin(2*3.141592653589793*(double)i/32));
+    return ESP_OK;
+}
+static float muse_audio_dbfs(const int16_t *pcm,size_t n)
+{return (float)(10*log10((double)muse_hf_energy(pcm,n)/(32768.0*32768.0)+1e-12));}
+static void muse_wakeword_on_audio(const int16_t *pcm,size_t n){(void)pcm;(void)n;++wake_frames;}
+static void pre_put(void){assert(!"idle(false) may not retain legacy pre-roll");}
+/* The voice task's input queue as its READY check peeks it: one event or none. */
+typedef enum {MUSE_PTT_DOWN,MUSE_PTT_UP} muse_ptt_t;
+typedef struct {muse_ptt_t type;bool wake;uint32_t epoch,mark;int64_t at_us;} muse_input_event_t;
+typedef int BaseType_t;
+#define pdTRUE 1
+#define pdFALSE 0
+static int s_queue;
+static bool queued;
+static muse_input_event_t queue_head;
+static uint32_t input_epoch=5;
+static BaseType_t xQueuePeek(int q,muse_input_event_t *ev,unsigned wait)
+{(void)q;(void)wait;if(!queued)return pdFALSE;*ev=queue_head;return pdTRUE;}
+static uint32_t muse_input_call_epoch(void){return input_epoch;}
+typedef enum {FACE_THINKING} face_t;
+static void face_show(face_t f){(void)f;assert(!call_on);}
+static bool voice_call_on(void){return muse_call_active();}
+@VOICE@
+
+static mg_dec_t decoder;
+static mg_encoder_t zero_encoder;
+static int16_t fifo[400];
+static size_t nfifo;
+static uint8_t zero_frame[40];
+static void setup_playback(void)
+{
+    mg_play_init(&play,16384);play.out_us=30000;
+    mg_play_params_t pp={.codec=mg_data_type_audio_lc3,.rate=16000,.channels=1,.frame_bytes=40};
+    assert(mg_play_check(&pp)==0&&mg_play_start(&play,&pp));play.keep_open=true;
+    assert(mg_dec_open(&decoder,&pp));assert(mg_encoder_open(&zero_encoder,mg_data_type_audio_lc3));
+    int16_t zeros[160]={0};assert(mg_encoder_feed(&zero_encoder,zeros,160,zero_frame,40)==40);
+    uint8_t burst[120];for(unsigned i=0;i<3;++i)memcpy(burst+i*40,zero_frame,40);
+    assert(mg_play_write(&play,burst,sizeof(burst)));
+    uint8_t raw[1024];
+    for(unsigned i=0;i<3;++i){
+        size_t b=mg_play_pop(&play,raw,sizeof(raw),10000);assert(b==40);
+        int16_t pcm[320];assert(mg_dec_run(&decoder,raw,b,pcm,320)==160);assert(!mg_spk_pcm_energetic(pcm,160));
+        speaker(pcm,160);mg_play_set_pending(&play,0);
+    }
+    assert(decoder.bad==0&&decoder.frames==3);
+    /* Force one actual trim repayment over freshly decoded 160-sample PCM:
+     * a due sample drop leaves 159, just as an underrun repayment can. */
+    int16_t pcm[160]={0};mg_trim_t trim;mg_trim_reset(&trim);mg_trim_owe(&trim,10000);
+    trim.repay_room=true;trim.phase=MG_PLAY_REPAY_EVERY;
+    nfifo=mg_trim_run(&trim,pcm,160,160);assert(nfifo==159&&trim.repaid==1);
+    memcpy(fifo,pcm,nfifo*sizeof(*pcm));mg_play_set_pending(&play,9937);
+    assert(mg_play_audible(&play)&&!mg_ble_speaker_active());
+}
+static void gap_chunk(bool incoming_silence)
+{
+    uint8_t raw[1024];size_t b=0;
+    if(incoming_silence){
+        int16_t zeros[160]={0};assert(mg_encoder_feed(&zero_encoder,zeros,160,zero_frame,40)==40);
+        assert(mg_play_write(&play,zero_frame,40));
+    }
+    b=mg_play_pop(&play,raw,sizeof(raw),10000);
+    size_t got=b?mg_dec_run(&decoder,raw,b,fifo+nfifo,400-nfifo):
+                   mg_dec_conceal(&decoder,fifo+nfifo,400-nfifo,10000);
+    assert(got==160);nfifo+=got;size_t whole=nfifo/160*160;
+    assert(whole==160);assert(!mg_spk_pcm_energetic(fifo,whole));speaker(fifo,whole);
+    memmove(fifo,fifo+whole,(nfifo-whole)*sizeof(*fifo));nfifo-=whole;
+    mg_play_set_pending(&play,(uint32_t)(nfifo*1000000/16000));
+    assert(nfifo==159&&play.pending_us==9937&&mg_play_audible(&play));
+}
+static void tick(int amplitude,bool incoming_silence)
+{
+    gap_chunk(incoming_silence);muse_handsfree_poll();
+    /* Real main-loop compatibility path: clientEcho may refill legacysettle,
+     * but real idle_capture feeds the controller before that early return. */
+    if(client_echo_playing())s_settle=15;
+    mic_amplitude=amplitude;idle_capture(false);
+}
+static void setup(void)
+{muse_handsfree_visible(false);muse_handsfree_motion_quiet(true);setup_playback();assert(!muse_handsfree_enabled());}
+static void release_all(void)
+{
+    call_on=false;++call_generation;muse_handsfree_poll();assert(!allocations&&!ring);
+    mg_dec_close(&decoder);mg_play_stop(&play,false);mg_play_release(&play);
+}
+static void arm(void)
+{for(unsigned i=0;i<35;++i)tick(0,false);assert(muse_handsfree_phase()==MUSE_HF_ARMED&&ring);}
+static void record(void)
+{for(unsigned i=0;i<8;++i)tick(1600,true);assert(muse_handsfree_phase()==MUSE_HF_RECORDING);}
+static void finish(void)
+{for(unsigned i=0;i<40&&!muse_handsfree_ready();++i)tick(0,false);assert(muse_handsfree_ready());assert(muse_handsfree_send());pre_reset();assert(sends&&sent_frames>320&&ring);}
+static void test_residue(void)
+{
+    setup();s_settle=100;arm();assert(s_settle>0);assert(!mg_voice_speaker_active());
+    record();finish();assert(sends==1&&!own_turn&&voice_pre_fill==0&&decoder.bad==0);
+    for(unsigned i=0;i<1000;++i)tick(0,false);
+    assert(nfifo==159&&mg_voice_audible()&&!mg_voice_speaker_active());
+    release_all();puts("PASS residue: real LC3 silence, immortal 159-sample FIFO, real idle feed sends speech");
+}
+static void test_echo(void)
+{
+    setup();arm();record();assert(s_frames>0); /* actual local recording before output interrupts */
+    int16_t speech[160];for(unsigned i=0;i<160;++i)speech[i]=(int16_t)(2000*sin(2*3.141592653589793*i/32));
+    int64_t began=now_us;speaker(speech,160);assert(mg_voice_speaker_active());
+    tick(1600,false);assert(muse_handsfree_phase()==MUSE_HF_SUPPRESSED&&s_frames==0&&s_pre_fill==0);
+    while(now_us-began<320000){tick(1600,false);assert(!muse_handsfree_ready()&&!sends);}
+    now_us=began+330000;assert(!mg_voice_speaker_active());
+    /* The calibrated call resumes after the actual speaker/DMA tail; a new
+     * 500-ms calibration here would lose a short spoken response entirely. */
+    tick(0,false);assert(muse_handsfree_phase()==MUSE_HF_ARMED);
+    for(unsigned i=0;i<10;++i)tick(1600,false);
+    assert(muse_handsfree_phase()==MUSE_HF_RECORDING);
+    finish();assert(sends==1);
+    release_all();puts("PASS echo: energetic output discards capture, bounded tail then short calibrated call response");
+}
+
+static void ready(void)
+{for(unsigned i=0;i<40&&!muse_handsfree_ready();++i)tick(0,false);assert(muse_handsfree_ready());}
+/* The voice task's READY check (handsfree_send_ready) against the input task's press. */
+static void test_ready_press(void)
+{
+    setup();arm();record();ready();
+    /* A tap after the check found the queue empty: its press stops the take before it goes. */
+    during_send=muse_handsfree_pressed;assert(handsfree_send_ready());
+    assert(!sends&&!during_send&&s_frames==0&&!muse_handsfree_ready());
+    arm();record();ready();
+    queued=true;queue_head=(muse_input_event_t){.type=MUSE_PTT_DOWN,.epoch=input_epoch};
+    assert(!handsfree_send_ready()&&!sends&&muse_handsfree_ready());   /* a new press waits: it goes first */
+    queue_head.type=MUSE_PTT_UP;   /* a release at the head is no press: the take goes */
+    assert(handsfree_send_ready()&&sends==1);
+    queued=false;release_all();
+    puts("PASS ready press: a tap after the queue check stops the take; a queued release doesn't, a new press holds it");
+}
+
+/* A reply's first energetic piece on the speaker (the player's write, through the real energy reader). */
+static void reply_starts(void)
+{
+    int16_t speech[160];for(unsigned i=0;i<160;++i)speech[i]=(int16_t)(2000*sin(2*3.141592653589793*i/32));
+    speaker(speech,160);assert(mg_voice_speaker_active());
+}
+/* The speaker is checked once, as a staged take is handed over: playing then, the take is dropped; a reply that
+ * starts once the take is being sent doesn't stop it, since the take holds the turn as a press does. */
+static void test_reply_at_send(void)
+{
+    setup();arm();record();ready();
+    reply_starts();assert(handsfree_send_ready()&&!sends&&!muse_handsfree_ready());
+    now_us+=400000;arm();record();ready();
+    during_send=reply_starts;assert(handsfree_send_ready()&&sends==1&&!during_send);
+    release_all();
+    puts("PASS reply at send: playing at the handover drops the take; a reply starting after it doesn't stop it");
+}
+
+int main(int argc,char **argv)
+{
+    assert(argc==2);
+    if(!strcmp(argv[1],"residue"))test_residue();else if(!strcmp(argv[1],"echo"))test_echo();
+    else if(!strcmp(argv[1],"ready_press"))test_ready_press();else if(!strcmp(argv[1],"reply_at_send"))test_reply_at_send();
+    else return 2;
+    assert(write_count);return 0;
+}

@@ -643,7 +643,7 @@ body housing dual Feetech serial bus servos (UART1 on GPIO 6/7 at 1 Mbps), 12
 WS2812C RGB LEDs driven by a PY32L020 I2C base expander, and an integrated
 550 mAh battery. The firmware features expressive pan/tilt micro-movements
 synced with Muse's conversational states (listening, thinking, speaking) with
-pitch stall protection, and an on-screen mic for touch-to-talk. To preserve battery life and prevent overheating, servo holding torque
+pitch stall protection, and an on-screen mic for touch-to-talk (the BLE profiles replace it with HOME Mic and Call controls). To preserve battery life and prevent overheating, servo holding torque
 is automatically released after ~1.4 s in idle, and the LEDs power down.
 The base battery powers the system via the M-Bus connector; ensure the base is firmly
 seated and its physical power switch is ON. See [Stack-Chan setup](m5stack-stackchan.md) for detailed hardware setup, kinematics, and serial configuration. Build with `tools/muse/board.sh build stackchan`, then flash with `tools/muse/board.sh flash stackchan`; the BLE profiles are `stackchan-gadget` and `stackchan-ble`, built and flashed with the same alias (the setup page has the backup to take before the first flash).

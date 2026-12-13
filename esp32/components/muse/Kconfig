@@ -362,6 +362,44 @@ menu "Muse"
             10 Hz awake and 4 Hz asleep. Battery use increases. Does not
             wake from a full power-off.
 
+    config MUSE_HANDSFREE_VAD
+        bool "Stack-Chan HOME listening and automatic call capture (experimental)"
+        depends on MUSE_BOARD_M5STACK_STACKCHAN && MUSE_GADGET_BLE_AUDIO && MUSE_GADGET_BLE_LIVE_CALL
+        depends on !MUSE_WAKEWORD_ENABLE
+        select MUSE_GADGET_BLE_LOCAL_CAPTURE
+        default n
+        help
+            Adds speech-gated HOME listening, the compact screen's HOME Mic
+            and Call controls, and automatic capture in owner calls. HOME
+            starts OFF, needs a real local tap, a proven client and the app's
+            push-to-talk on, and turns off when hidden, covered or asleep, on
+            lost proof or a PWR press, at any call (it stays off after), or
+            if it is still waiting for a reply after 30 s; when the assistant
+            goes idle first, with or without a reply, HOME listens again. A
+            live, unheld owner call, one the phone starts included, captures
+            automatically while its Mic and the app's push-to-talk are on (as
+            HOME and a PWR press in a call need) and the screen is awake,
+            with nothing pressed; HOME off doesn't stop it, and turning
+            push-to-talk off ends a running capture. A card over the native
+            or avatar call view hides Mic and End and pauses that capture
+            until it goes, as sleep does, dropping the take under way however
+            briefly it shows; under the call's video, a card pauses it only
+            until a whole picture of the call is presented with its control
+            overlay. The call's
+            own Mic (on at the start, local mute/unmute) and its End come
+            with the BLE-audio profiles either way. Complete
+            utterances are staged before transmission. This is not a wakeword
+            recognizer or continuous full-duplex audio. Playback suppresses
+            retention/transmission to prevent echo. Calls use proof, context
+            and end guards. Servos also release torque while HOME listening
+            is on (in owner calls they do either way). Transmitted audio
+            cannot be recalled. Without it, the face keeps its on-screen mic
+            for touch-to-talk, owner calls keep their own Mic and End, and
+            PWR stays push-to-talk; a build that turns it off sets
+            CONFIG_MUSE_DEVICE_GUIDE back to
+            devices/guides/m5stack-stackchan-ble.md, as
+            sdkconfig.muse-m5stack-stackchan-no-listening does.
+
     config MUSE_C6_DRAW_BUF_LINES
         int "C6 display buffer height (lines)"
         depends on MUSE_BOARD_WAVESHARE_C6_18

@@ -25,6 +25,9 @@
 #include "muse_restart.h"
 #include "muse_wdt.h"
 #include "muse_input.h"
+#if CONFIG_MUSE_HANDSFREE_VAD
+#include "muse_handsfree.h"
+#endif
 #if !CONFIG_MUSE_UI_FREEINK
 #include "muse_touch.h"
 #include "muse_call_controls.h"
@@ -1328,7 +1331,14 @@ static void check_sleep(void)
      * USB keep-alive; a screen_on_external_power board's USB, above, is the
      * exception); only Sleep when charged: Never holds a lit
      * one, below. The mic captures for someone: the ring stays in sight. */
+#if CONFIG_MUSE_HANDSFREE_VAD
+    /* A hands-free listener that is only armed is idle: its ring doesn't
+     * hold the screen past the timeout. A capture under way still does. */
+    bool armed = muse_handsfree_enabled() && muse_handsfree_phase() == MUSE_HF_ARMED;
+    if (muse_mic_ring_on() && !armed) return;
+#else
     if (muse_mic_ring_on()) return;
+#endif
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     /* A vibration pattern plays: it vetoes sleep until it ends. */
     if (mg_ble_haptic_busy()) return;
@@ -1359,6 +1369,9 @@ static void check_sleep(void)
     bool rested = !s_held_seen_us || now - s_held_seen_us > (int64_t)after * 1000000;
     if (after && !muse_state_asleep() && (mode == MUSE_MODE_IDLE || turn) && rested
         && muse_state_idle_secs() > after) {
+#if CONFIG_MUSE_HANDSFREE_VAD
+        muse_handsfree_set_enabled(false, false, 0);   /* revokes staged audio before the ring goes out of sight */
+#endif
         set_asleep(true, "auto-sleep");
     }
 }
@@ -2307,6 +2320,9 @@ static void input_task(void *arg)
         update_wake_take();               /* an update asks: the screen up (the keypad first if locked) */
         own = update_prompt_press(own, up);   /* a press on the update's prompt confirms the update, only that */
         if (own & MUSE_BTN_TALK_PRESS) {
+#if CONFIG_MUSE_HANDSFREE_VAD
+            muse_handsfree_pressed();   /* first: staged automatic audio stops now, not behind the hook's BLE lock */
+#endif
             muse_input_press(MUSE_PRESS_KEY);   /* the talk key's own press (never the bench's below) */
         }
         unsigned keys = own | bench_talk();
