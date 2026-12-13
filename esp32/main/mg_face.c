@@ -479,6 +479,15 @@ static int face_bands(int w, int h, face_band_t *b, int max)
     muse_home_geom(w, h, muse_board->round, muse_board->corner_px, &g);
     int n = 0, top = g.top;
 #define BAND(a, z) do { if (n < max) { b[n].y0 = (a) < 0 ? 0 : (a); b[n].y1 = (z) > h ? h : (z); n++; } } while (0)
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    if (w > h && h <= 320) {
+        /* The compact home has status icons at y=1 and an 8px label at y=22,
+         * not a clock/date. A continuous header avoids seams over the face. */
+        BAND(0, 32);
+        BAND(g.dot_cy - g.dot_d - 4, g.dot_cy + g.dot_d + 4);
+        return n;
+    }
+#endif
     BAND(top + g.batt_top - 2, top + g.batt_top + g.batt_h + 2);
     BAND(top + g.time_top - 4, top + g.time_top + g.time_digits + 4);
     BAND(top + g.date_top - 4, top + g.date_top + g.date_caps + 4);

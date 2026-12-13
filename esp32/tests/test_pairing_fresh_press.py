@@ -179,7 +179,7 @@ typedef struct { int32_t x, y; } lv_point_t;
 typedef struct { lv_point_t point; int state; bool continue_reading; } lv_indev_data_t;
 typedef void (*lv_indev_read_cb_t)(lv_indev_t *, lv_indev_data_t *);
 typedef struct { bool (*wanted)(void); void (*sample)(bool pressed, uint16_t x, uint16_t y); } muse_touch_sink_t;
-/* muse_touch.h's per-task read record: every read here is LVGL's task's. */
+/* muse_touch.h's per-task read record (the Stack-Chan bridge's checked reads): every read here is LVGL's task's. */
 typedef enum { MUSE_TOUCH_SAMPLE_UNKNOWN, MUSE_TOUCH_SAMPLE_PHYSICAL, MUSE_TOUCH_SAMPLE_SYNTHETIC } muse_touch_sample_t;
 static TaskHandle_t xTaskGetCurrentTaskHandle(void) { return 1; }
 static void lv_indev_wait_release(lv_indev_t *indev);   /* LVGL's (below) */

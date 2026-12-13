@@ -357,7 +357,7 @@ board's 12-LED ring, which the XVF3800 drives over I2C.
 | Seeed XIAO AMOLED Display, 2.16" square module (experimental) | UI, ENTER push-to-talk, touch, settings, images | `tools/muse/board.sh build xiao-amoled-216` |
 | M5Stack CoreS3 | UI, touch, PWR push-to-talk, settings, images | see [`AGENTS.md`](AGENTS.md#boards-with-the-full-ui-by-hand) |
 | M5Stack CoreS3 Lite | UI, touch, PWR push-to-talk, settings, images | see [`AGENTS.md`](AGENTS.md#boards-with-the-full-ui-by-hand) |
-| M5Stack Stack-Chan | UI, touch, PWR push-to-talk, settings, images, pan/tilt head and base LEDs | `tools/muse/board.sh build stackchan`, see [setup](devices/m5stack-stackchan.md) |
+| M5Stack Stack-Chan | UI, touch, PWR push-to-talk, settings, images, pan/tilt head and base LEDs; optional BLE audio | `tools/muse/board.sh build stackchan` (Wi-Fi), `stackchan-gadget` (Wi-Fi + BLE), `stackchan-ble` (BLE-only); see [setup](devices/m5stack-stackchan.md) |
 | Guition JC3248W535 | UI, touch, settings, images, speaker; push-to-talk with an added PDM or I2S mic | `tools/muse/board.sh build jc3248w535` |
 | Waveshare ESP32-S3-Touch-LCD-7 | UI, touch, settings, images; no built-in audio | `tools/muse/board.sh build lcd7` |
 | Waveshare ESP32-S3-Touch-LCD-1.28 | UI, touch, settings, images; no built-in audio | `tools/muse/board.sh build lcd128` |
@@ -594,12 +594,16 @@ A few things worth knowing:
 - **Talk over BLE instead of Wi-Fi.** With `CONFIG_MUSE_GADGET_BLE_AUDIO`
   (on in the gadget profiles of the Waveshare S3 1.75C and the SenseCAP
   Watcher, `tools/muse/board.sh build s3-gadget` / `watcher-gadget`, the C6's
-  BLE-only build and the BLE video builds; the web flasher's images of those
-  boards are Wi-Fi Muse builds without it), the device also speaks the musegadgets BLE
-  protocol in [`../protocols`](../protocols): an app that connects and turns on
-  push-to-talk gets your voice as SBC or LC3 audio, and the rest still goes to
-  Muse over Wi-Fi. The Muse app sets the gadget up with Link setup (a press
-  of the talk button confirms it), then proves on each connection that it
+  BLE-only build, the BLE video builds and the Stack-Chan's BLE profiles,
+  `stackchan-gadget` / `stackchan-ble`; the web flasher's images, of the
+  boards in its catalogue, are Wi-Fi Muse builds without it, and it has no
+  Stack-Chan image), the device also speaks the musegadgets BLE protocol in
+  [`../protocols`](../protocols): an app that connects and turns on
+  push-to-talk gets your voice as SBC or LC3 audio, and on a profile with
+  Wi-Fi the rest still goes to Muse over Wi-Fi. The Muse app sets the gadget
+  up with Link setup (a press of the talk button confirms it, or on a board
+  that confirms only on its screen, such as the Stack-Chan's BLE profiles, a
+  tap on Confirm), then proves on each connection that it
   holds the gadget's token (the token proof); the BLE link itself isn't
   encrypted. With
   `CONFIG_MUSE_GADGET_BLE_STANDALONE` a board is a BLE gadget only, with Wi-Fi

@@ -19,4 +19,5 @@
 #pragma once
 #include <stdbool.h>
 bool muse_video_is_open(void);
+bool muse_video_covers_ui(void);
 bool muse_video_tick(void);

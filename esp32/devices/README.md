@@ -120,8 +120,10 @@ overlays sets `CONFIG_HOMEHUB_BLE_PRODUCT_CODE` and
 `CONFIG_HOMEHUB_BLE_NAME_TAIL_WIFI_MAC`, so XXXXXX stays the last three Wi-Fi
 MAC bytes, the digits these boards advertised before. The Waveshare S3
 1.75C's gadget profile (`s3-gadget`) advertises `MuseGadget-W175-XXXXXX`, its
-Bluetooth address tail. Other boards, and the 1.75C's and the Watcher's Wi-Fi
-builds, keep `MuseGadget-XXXXXX`.
+Bluetooth address tail. The M5Stack Stack-Chan's BLE profiles
+(`stackchan-gadget`, `stackchan-ble`) advertise `MuseGadget-StackChan-XXXXXX`,
+with no catalog code. Other boards, and the 1.75C's, the Watcher's and the
+Stack-Chan's Wi-Fi builds, keep `MuseGadget-XXXXXX`.
 
 ### Low battery
 
@@ -235,15 +237,20 @@ battery weren't.
 Push-to-talk over BLE is the musegadgets BLE protocol
 ([`components/muse_gadget_ble`](../components/muse_gadget_ble/README.md)): an
 app connected over BLE that turns on push-to-talk gets the talk button's audio
-as SBC or LC3, and otherwise it goes to Muse over Wi-Fi as before. It's on in
+as SBC or LC3, and otherwise, on a profile with Wi-Fi, it goes to Muse over
+Wi-Fi as before. It's on in
 the gadget profiles of the Waveshare S3 1.75C and the SenseCAP Watcher
 (`tools/muse/board.sh build s3-gadget` / `watcher-gadget`: the board's
 overlay, then `sdkconfig.muse-waveshare-s3-175c-gadget` /
-`sdkconfig.muse-sensecap-watcher-gadget`), the C6's BLE-only build and the BLE
-video builds (`sdkconfig.muse-video-ble`), where the Muse app's setup can skip
+`sdkconfig.muse-sensecap-watcher-gadget`), the C6's BLE-only build, the BLE
+video builds (`sdkconfig.muse-video-ble`) and the Stack-Chan's BLE profiles
+(`stackchan-gadget` / `stackchan-ble`: `sdkconfig.muse-m5stack-stackchan-gadget`,
+then `sdkconfig.muse-m5stack-stackchan-ble`; first-boot volume 90, and setup is
+confirmed on the screen's Confirm, never `PWR`), where the Muse app's setup can skip
 Wi-Fi and the app checks the gadget's token with the token proof on each
-connection. The boards' own overlays alone are the Wi-Fi Muse builds the web
-flasher ships, without it. Other boards with a mic and PSRAM can opt in: copy
+connection. The boards' own overlays alone are Wi-Fi Muse builds, without it;
+that's what the web flasher ships for the boards in its catalogue (it has no
+Stack-Chan image). Other boards with a mic and PSRAM can opt in: copy
 the BLE gadget block of `sdkconfig.muse-waveshare-s3-175c-gadget` into their
 overlay
 (`CONFIG_MUSE_GADGET_BLE_AUDIO=y` with both watchdogs on, which the build
@@ -639,7 +646,7 @@ synced with Muse's conversational states (listening, thinking, speaking) with
 pitch stall protection, and an on-screen mic for touch-to-talk. To preserve battery life and prevent overheating, servo holding torque
 is automatically released after ~1.4 s in idle, and the LEDs power down.
 The base battery powers the system via the M-Bus connector; ensure the base is firmly
-seated and its physical power switch is ON. See [Stack-Chan setup](m5stack-stackchan.md) for detailed hardware setup, kinematics, and serial configuration. Build with `tools/muse/board.sh build stackchan`, then flash with `tools/muse/board.sh flash stackchan`.
+seated and its physical power switch is ON. See [Stack-Chan setup](m5stack-stackchan.md) for detailed hardware setup, kinematics, and serial configuration. Build with `tools/muse/board.sh build stackchan`, then flash with `tools/muse/board.sh flash stackchan`; the BLE profiles are `stackchan-gadget` and `stackchan-ble`, built and flashed with the same alias (the setup page has the backup to take before the first flash).
 
 The M5Stack StickC Plus2 runs the full UI on a classic ESP32, as does the Core2
 below. It has
@@ -1138,6 +1145,8 @@ board's overlays, in order:
 | M5Stack CoreS3 | `esp32s3` | [`devices/sdkconfig.muse`](sdkconfig.muse), [`devices/sdkconfig.muse-m5stack-cores3`](sdkconfig.muse-m5stack-cores3) | `tools/muse/board.sh build cores3` |
 | M5Stack CoreS3 Lite | `esp32s3` | [`devices/sdkconfig.muse`](sdkconfig.muse), [`devices/sdkconfig.muse-m5stack-cores3lite`](sdkconfig.muse-m5stack-cores3lite) | `tools/muse/board.sh build cores3lite` |
 | M5Stack Stack-Chan | `esp32s3` | [`devices/sdkconfig.muse`](sdkconfig.muse), [`devices/sdkconfig.muse-m5stack-stackchan`](sdkconfig.muse-m5stack-stackchan) | `tools/muse/board.sh build stackchan` |
+| Stack-Chan, Wi-Fi + BLE audio | `esp32s3` | the Stack-Chan's, then [`sdkconfig.muse-m5stack-stackchan-gadget`](sdkconfig.muse-m5stack-stackchan-gadget) | `tools/muse/board.sh build stackchan-gadget` |
+| Stack-Chan, BLE-only audio and device session | `esp32s3` | the gadget's, then [`sdkconfig.muse-m5stack-stackchan-ble`](sdkconfig.muse-m5stack-stackchan-ble) | `tools/muse/board.sh build stackchan-ble` |
 | Guition JC3248W535 | `esp32s3` | [`devices/sdkconfig.muse`](sdkconfig.muse), [`devices/sdkconfig.muse-guition-jc3248w535`](sdkconfig.muse-guition-jc3248w535) | `tools/muse/board.sh build jc3248w535` |
 | Waveshare ESP32-S3-Touch-LCD-7 | `esp32s3` | [`devices/sdkconfig.muse`](sdkconfig.muse), [`devices/sdkconfig.muse-waveshare-s3-lcd7`](sdkconfig.muse-waveshare-s3-lcd7) | `tools/muse/board.sh build lcd7` |
 | Waveshare ESP32-S3-Touch-LCD-1.28 | `esp32s3` | [`devices/sdkconfig.muse`](sdkconfig.muse), [`devices/sdkconfig.muse-waveshare-s3-lcd128`](sdkconfig.muse-waveshare-s3-lcd128) | `tools/muse/board.sh build lcd128` |

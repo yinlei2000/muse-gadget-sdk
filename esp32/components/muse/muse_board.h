@@ -147,6 +147,14 @@ typedef struct {
      * nothing else running (the StopWatch: its power chip's watchdog and I2C
      * sleep off). May be NULL. */
     esp_err_t (*safe_init)(void);
+    /* Optional minimum setup for reading safe_key before the boot's entry
+     * watcher is armed, including before storage is ready. No display, audio
+     * or motors. NULL: safe_key is already readable (for example a raw GPIO). */
+    esp_err_t (*safe_key_init)(void);
+    /* SAFE-only safety work before the storage gate (for example cutting
+     * retained motor power). Must be storage-independent and start no radios,
+     * display or audio. NULL: no such early action. */
+    esp_err_t (*safe_early)(void);
     /* SAFE mode's way out: the talk or boot
      * key's state now, read without init (a raw GPIO, or what safe_init set
      * up), polled every 50 ms; held 5 s, the gadget restarts normally. NULL:

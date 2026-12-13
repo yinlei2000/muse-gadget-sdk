@@ -45,6 +45,10 @@ static const char *TAG = "muse_audio";
 static muse_audio_tx_t s_tx;   /* internal RAM: the ISR's */
 static portMUX_TYPE s_tx_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_tx_on;
+static i2s_chan_handle_t volatile s_tx_chan;   /* the attached channel, for muse_audio_tx_submit */
+/* How long a write waits for the channel and a free DMA buffer: as long as
+ * esp_codec_dev's I2S data interface waits (DEFAULT_WAIT_TIMEOUT). */
+#define TX_WRITE_MS 1000
 
 static bool IRAM_ATTR on_sent(i2s_chan_handle_t handle, i2s_event_data_t *event, void *ctx)
 {
@@ -76,8 +80,35 @@ esp_err_t muse_audio_attach_tx(i2s_chan_handle_t tx)
         muse_audio_tx_init(&s_tx, desc, frames, MUSE_AUDIO_RATE, NULL, 0);
         return err;
     }
+    s_tx_chan = tx;
     s_tx_on = true;
     return ESP_OK;
+}
+
+void muse_audio_detach_tx(void)
+{
+    /* The board has stopped and deleted the channel: no on_sent can run.
+     * Drop the state under the same lock as a concurrent clear or write. */
+    portENTER_CRITICAL(&s_tx_mux);
+    s_tx_on = false;
+    int16_t *ring = s_tx.ring;
+    s_tx.ring = NULL;
+    s_tx.ring_len = 0;
+    s_tx.known = 0;
+    portEXIT_CRITICAL(&s_tx_mux);
+    free(ring);
+}
+
+esp_err_t muse_audio_tx_submit(const void *stereo, size_t bytes, size_t *written)
+{
+    *written = 0;
+    i2s_chan_handle_t tx = s_tx_chan;
+    if (!s_tx_on || !tx) {
+        return ESP_ERR_INVALID_STATE;   /* not attached, or detached after a failed board start */
+    }
+    /* *written is what the driver copied into its DMA buffers: short when the
+     * channel stops mid-write (still ESP_OK) or a buffer doesn't free in time. */
+    return i2s_channel_write(tx, stereo, bytes, written, TX_WRITE_MS);
 }
 
 size_t muse_audio_tx_note_begin(size_t frames)
@@ -133,6 +164,18 @@ esp_err_t muse_audio_attach_tx(i2s_chan_handle_t tx)
 {
     (void)tx;
     return ESP_OK;
+}
+
+void muse_audio_detach_tx(void)
+{
+}
+
+esp_err_t muse_audio_tx_submit(const void *stereo, size_t bytes, size_t *written)
+{
+    (void)stereo;
+    (void)bytes;
+    *written = 0;
+    return ESP_ERR_NOT_SUPPORTED;
 }
 
 size_t muse_audio_tx_note_begin(size_t frames)

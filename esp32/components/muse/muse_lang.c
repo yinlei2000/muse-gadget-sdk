@@ -122,6 +122,8 @@ static const muse_lang_entry_t MESSAGES[] = {
     { "Phone setup off", "Đã tắt cài đặt qua điện thoại" },
     { "Resetting...", "Đang đặt lại..." },
     { "RESTARTING...", "Đang khởi động lại..." },
+    /* The Stack-Chan's call microphone */
+    { "Call microphone is off", "Mic cuộc gọi đang tắt" },
 };
 
 /* The button menu (muse_menu.c) and the pairing card (muse_ui.c): sentence
@@ -311,6 +313,8 @@ static const muse_lang_entry_t MESSAGES[] = {
     { "Phone setup off", "CONFIG. PELO CELULAR DESLIGADA" },
     { "Resetting...", "REDEFININDO..." },
     { "RESTARTING...", "REINICIANDO..." },
+    /* The Stack-Chan's call microphone */
+    { "Call microphone is off", "MICROFONE DA CHAMADA DESLIGADO" },
 };
 
 /* The button menu (muse_menu.c), the pairing card (muse_ui.c), the latest

@@ -69,6 +69,15 @@
 
 static const char *TAG = "muse_video";
 
+/* The stream-generation guard on claiming a drawn picture, and the call's
+ * visible-picture flag behind muse_video_call_visible(): reusable, but only
+ * the Stack-Chan, whose draw_frame returns once its last piece is on the
+ * panel, turns them on for now. Other boards claim pictures as before. */
+#define VIDEO_PUBLISH_GUARD CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+#if VIDEO_PUBLISH_GUARD
+#include <stdatomic.h>
+#endif
+
 #if   CONFIG_IDF_TARGET_ESP32S3
 #define MAX_SRC 240                    /* 2x upscaled, up to 480 px */
 #else
@@ -166,6 +175,10 @@ typedef struct {
     uint32_t bytes, dec_us, top_us, bot_us;
     bool key;
     uint32_t dec_index;                /* which decode this picture was (s_dec_index): ring_check */
+#if VIDEO_PUBLISH_GUARD
+    uint32_t stream_gen;               /* decoder's owning stream; never publish into a replacement */
+    uint32_t call_life;                /* the call (or no call) its bytes arrived in (frame_life) */
+#endif
     bool waited;                       /* the decoder waited for its frame's last bytes: keeping up (the lip-sync floor) */
 } slot_t;
 
@@ -242,6 +255,127 @@ static bool held(void)
 {
     return s_hold || s_cover;
 }
+#if VIDEO_PUBLISH_GUARD
+/*
+ * The call's moving video on the panel (muse_video_call_visible): an epoch
+ * that each event taking the picture away moves on (a lock or keypad, the
+ * view giving the screen back, a stop, a close, a new stream, the call's
+ * start or end), and the epoch the show task read before it last claimed a
+ * drawn picture of the stream that's on. Visible only while the two match,
+ * so a picture claimed after such an event, by a check made before it,
+ * never counts. Atomics only: the BLE side reads it with its lock held.
+ */
+static atomic_uint s_vis_epoch = 1, s_vis_shown;
+/*
+ * The call's last picture as the panel still holds it, for the controls drawn
+ * over it (muse_video_call_shown_overlay): an epoch of its own, which a stop
+ * or a new stream of the call doesn't move (the show task keeps that picture
+ * up meanwhile: CALL_STOP_HOLD_US after a stop, or until the new stream's
+ * first picture), and everything else that takes the picture away does.
+ * s_pres_shown: the epoch read before the picture now presented was drawn
+ * (one claimed, or one drawn whole as its stream stopped).
+ * s_pres_ovl, s_pres_ovl_pub: its overlay's gen, and the epoch it was drawn
+ * with (0: the overlay changed during the draw, so the picture holds a mix).
+ * s_pres_win_x, s_pres_win_y: where it is on the panel, start << 16 | end
+ * (end exclusive).
+ */
+static atomic_uint s_pres_epoch = 1, s_pres_shown, s_pres_ovl, s_pres_ovl_pub, s_pres_win_x, s_pres_win_y;
+/* The picture stops being the call's moving video but stays on the panel: a stop, a new stream. */
+static void moving_drop(void)
+{
+    atomic_fetch_add(&s_vis_epoch, 1);
+}
+/* The picture goes: a lock or keypad, the view giving the screen back, a close, a failed draw, a picture drawn over
+ * it and not presented, the call's start or end. */
+static void visible_drop(void)
+{
+    moving_drop();
+    atomic_fetch_add(&s_pres_epoch, 1);
+}
+/* A picture of the stream and call on now that the frame path drew over the one presented and whose decode then
+ * failed (the show task draws from the decoder's first rows): the call lifetime it was for (0: none), until a picture
+ * is presented or the panel goes back to LVGL (pause_lvgl). A newer stream of the call keeps it: until that stream
+ * draws a picture, the failed one is still on the panel. Mic and End are painted on it and count for nothing
+ * (held_controls_stale). The show task's. */
+static uint32_t s_late_fail_life;
+/* A draw failed (muse_video_draw_failed), and the stream the failed draw was
+ * for (s_fault_gen, latched at the failure: s_draw_gen moves on with the
+ * next picture): all the show task's alone. s_retiring, under the task lock:
+ * that stream is closing, so begin waits. */
+static bool s_draw_fault;
+static uint32_t s_draw_gen, s_fault_gen;
+static uint32_t s_draw_life;   /* ...and the call lifetime it draws for (muse_video_draw_current) */
+static bool s_retiring;
+/*
+ * Call lifetimes: each call start and end begins a new one (call_life_begin),
+ * and a frame belongs to the lifetime its bytes arrived in, stamped as the
+ * decoder takes it (frame_life). A stream can outlive its call (a newer call
+ * voids the old one's deferred close), but its frames from before the
+ * boundary are the old call's: never drawn into, or claimed for, the new one.
+ * s_life_gen/s_life_at: the stream that was on at the last boundary and how
+ * far its ring had been written then. Under s_life_mux.
+ */
+static uint32_t s_call_life = 1, s_life_gen, s_life_at;
+static portMUX_TYPE s_life_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t call_life(void)
+{
+    portENTER_CRITICAL(&s_life_mux);
+    uint32_t life = s_call_life;
+    portEXIT_CRITICAL(&s_life_mux);
+    return life;
+}
+/* Where the frame a pop just returned (n payload bytes) began in the ring: past
+ * any bytes the pop skipped to find it (a restart, a loss, a resync). */
+static uint32_t frame_start(const muse_vstream_t *vs, int32_t n)
+{
+    return vs->tail - (MUSE_VIDEO_FRAME_HEADER_LEN + (uint32_t)n);
+}
+/* A frame of stream gen whose bytes start at or after ring position first: the
+ * lifetime now, unless they started before the last boundary (the old one). */
+static uint32_t frame_life(uint32_t gen, uint32_t first)
+{
+    portENTER_CRITICAL(&s_life_mux);
+    uint32_t life = s_call_life;
+    bool before = s_life_gen == gen && (int32_t)(first - s_life_at) < 0;
+    portEXIT_CRITICAL(&s_life_mux);
+    return before ? life - 1 : life;
+}
+/* The lifetime of the last picture published (commit_call_picture), under s_life_mux. While it isn't the lifetime
+ * now, a call started or ended and no picture of it is on the panel yet: the old call's paused picture gives the
+ * screen back to the UI (the calling screen, the call's controls and End) until one is (show task). */
+static uint32_t s_pic_life;
+static bool call_changed_unshown(void)
+{
+    portENTER_CRITICAL(&s_life_mux);
+    bool changed = s_pic_life != s_call_life;
+    portEXIT_CRITICAL(&s_life_mux);
+    return changed;
+}
+/* The show task gave the panel back to LVGL during a call (pause_lvgl), whatever the reason (a stall, a stop whose
+ * hold a mic ring change ended, a new call's yield), and hasn't taken it again: written only there, before LVGL
+ * resumes. */
+static volatile bool s_handback;
+#else
+static inline void visible_drop(void)
+{
+}
+static inline void moving_drop(void)
+{
+}
+static inline bool call_changed_unshown(void)
+{
+    return false;
+}
+static const bool s_handback = false;
+#endif
+/* In a call that has no picture of its own on the panel yet (one that just started after another, NONE to LIVE,
+ * as well as one still calling), or once the show task has handed the panel back in a call: the video view steps
+ * aside, so the UI's tick reaches the call's own screen with its End and Mic, and arms a card waiting under the
+ * video (muse_ui.c returns before update_chrome and muse_call_tick while muse_video_tick says the view is up). */
+static bool call_view_yields(void)
+{
+    return s_call && (call_changed_unshown() || s_handback);
+}
 /* The call's last picture shown, across its streams (an app
  * that stops its video, or changes size with a stop and a new start, keeps
  * the call's clock; s_last_shown_t is the stream's, for the latency echo).
@@ -251,6 +385,54 @@ static volatile int64_t s_call_shown_t;
  * in a call that had a picture); 0: not stopped. The line's reference until
  * the next picture of a newer stream, a new start that sends none included. */
 static volatile int64_t s_call_stop_t;
+#if VIDEO_PUBLISH_GUARD
+/* A call's start or end (muse_video_call): a new lifetime, and the call's own state from before any picture of it, in
+ * one step with commit_call_picture's. gen: the stream on now (s_gen); calling: it starts calling (its screen covers
+ * until its first picture). */
+static void call_life_begin(uint32_t gen, bool calling)
+{
+    const muse_video_transport_t *t = s_tp;
+    portENTER_CRITICAL(&s_life_mux);
+    visible_drop();   /* a call that starts or ends shows no picture of its own yet: before its lifetime is seen */
+    s_life_gen = gen;
+    s_life_at = t && t->ring ? t->ring->head : 0;
+    s_call_life++;
+    s_call_fail = NULL;
+    s_call_stalled = false;
+    s_call_shown_t = 0;
+    s_call_stop_t = 0;
+    s_shown32_ok = false;   /* the A/V anchor: no picture of this lifetime on the panel yet */
+    if (calling) {
+        s_call_cover = true;
+    }
+    portEXIT_CRITICAL(&s_life_mux);
+}
+
+/* A published picture's word to the call, made only if its lifetime is still the call's now, under the same lock as
+ * the boundary (s_life_mux): an older frame finishing its commit as a call starts or ends never ends the new
+ * call's handback, calling screen or stall clock, nor becomes its A/V anchor's picture (shown32: its frame number,
+ * NULL for a UI stream's), and the boundary's own step (call_life_begin) sets those for the new call before any
+ * picture of it can commit. */
+static void commit_call_picture(uint32_t life, int64_t now, bool streaming, const uint32_t *shown32)
+{
+    portENTER_CRITICAL(&s_life_mux);
+    if (life == s_call_life) {
+        if (shown32) {
+            s_shown32 = *shown32;   /* drawn: on the panel from now (the A/V anchor waits for it) */
+            s_shown32_ok = true;
+        }
+        s_pic_life = life;
+        s_call_cover = false;   /* the call's first picture replaces the calling screen */
+        s_call_fail = NULL;
+        s_call_stalled = false;   /* pictures again: the view is back */
+        s_call_shown_t = now;
+        if (streaming) {
+            s_call_stop_t = 0;   /* a picture of a stream that's on (not the stopped one's last, still decoding) */
+        }
+    }
+    portEXIT_CRITICAL(&s_life_mux);
+}
+#endif
 static volatile bool s_ui_up;          /* the UI's frame tick has run: the panel and its sender exist */
 static volatile bool s_wake_req;       /* begin() found the screen dark: the show task wakes it */
 static volatile int s_refusals;        /* begin() refused in a row: a stuck UI shows up here */
@@ -427,15 +609,77 @@ bool muse_video_view_open(void)
 
 bool muse_video_shown32(uint32_t *frame)
 {
+#if VIDEO_PUBLISH_GUARD
+    /* With the call lifetime's steps (call_life_begin, commit_call_picture): never an older call's picture. */
+    portENTER_CRITICAL(&s_life_mux);
+#endif
     uint32_t f = s_shown32;
     bool ok = s_shown32_ok && s_streaming;
+#if VIDEO_PUBLISH_GUARD
+    portEXIT_CRITICAL(&s_life_mux);
+#endif
     *frame = f;
     return ok;
 }
 
 bool muse_video_drawing(void)
 {
+#if VIDEO_PUBLISH_GUARD
+    /* Only once the render pause is acknowledged: until then LVGL can still
+     * flush and read the touch controller, and it keeps the input. */
+    return s_paused && muse_lvgl_hold_stopped();
+#else
     return s_paused;
+#endif
+}
+
+bool muse_video_covers_ui(void)
+{
+#if VIDEO_PUBLISH_GUARD
+    /* The view open with the show task stepped aside (a stall, a stop, a new
+     * call's yield) leaves LVGL's frames, a card's included, on the panel:
+     * only the show task's own drawing covers them, and the board's bridge
+     * disarms the prompts as it takes the panel (muse_ui_prompts_covered). */
+    return muse_video_drawing();
+#else
+    return s_open;
+#endif
+}
+
+bool muse_video_call_visible(void)
+{
+#if VIDEO_PUBLISH_GUARD
+    unsigned shown = atomic_load(&s_vis_shown);
+    return shown && shown == atomic_load(&s_vis_epoch) && s_call && !s_ui;
+#else
+    return false;
+#endif
+}
+
+bool muse_video_call_shown_overlay(uint32_t *gen, muse_board_win_t *win)
+{
+#if VIDEO_PUBLISH_GUARD
+    /* Read in the reverse of the order the show task writes them: a gen and
+     * place read here are that picture's, or a later whole picture's of the
+     * same epoch. */
+    unsigned shown = atomic_load(&s_pres_shown);
+    unsigned pub = atomic_load(&s_pres_ovl_pub);
+    uint32_t g = atomic_load(&s_pres_ovl);
+    unsigned wx = atomic_load(&s_pres_win_x), wy = atomic_load(&s_pres_win_y);
+    bool ok = shown && pub == shown && shown == atomic_load(&s_pres_epoch) && s_call && !s_ui;
+    if (ok && gen) {
+        *gen = g;
+    }
+    if (ok && win) {
+        *win = (muse_board_win_t){ (int16_t)(wx >> 16), (int16_t)(wy >> 16), (int16_t)((wx & 0xffffu) - (wx >> 16)),
+                                   (int16_t)((wy & 0xffffu) - (wy >> 16)) };
+    }
+    return ok;
+#else
+    (void)gen;
+    (void)win;
+    return false;
+#endif
 }
 
 void muse_video_set_audio_clock(bool (*clock)(uint32_t *frame, int32_t *pos_us))
@@ -613,6 +857,15 @@ const muse_video_caps_t *muse_video_caps(void)
         /* Lossless still patches over the frame buffer (muse_ui_fb.c), where the ROM's inflate works. */
         .ui_still = muse_ui_fb_can_inflate() ? 1u << 1 : 0,   /* mg_video_still_rgb565_zlib */
     };
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    /* A 4:3 landscape picture doubles exactly onto this 320x240 panel, and
+     * 15 fps keeps the decode and link work per second below 120x120 at 30. */
+    s_caps.sug_w = 160;
+    s_caps.sug_h = 120;
+    s_caps.sug_fps = 15;
+    s_caps.sug_kbps = 300;
+    s_caps.max_fps_enforced = true;   /* the 30 it offers is a limit here */
+#endif
     return &s_caps;
 }
 
@@ -1879,6 +2132,15 @@ static void pause_lvgl(bool pause)
         return;
     }
     s_paused = pause;
+#if VIDEO_PUBLISH_GUARD
+    s_handback = !pause && s_call;   /* before LVGL runs: its first tick hands a call's screen to the call's view */
+    if (!pause) {
+        s_late_fail_life = 0;   /* LVGL draws over a picture that failed as it was drawn: nothing left to hand over */
+    }
+#endif
+    if (!pause) {
+        visible_drop();   /* before the face (or the call's controls) can draw over the picture */
+    }
     /* LVGL only. Not the board's display_pause: that's the screen-off path,
      * and on the StopWatch it also cuts the OLED's rail, so the video went to
      * an unpowered panel (a dark screen with frames "shown"). The two share
@@ -2125,23 +2387,44 @@ static void dot_check(void)
     }
 }
 
+/* The picture being drawn is still its call's and its stream's (muse_video.h). */
+bool muse_video_draw_current(void)
+{
+#if VIDEO_PUBLISH_GUARD
+    return s_draw_gen == s_gen && s_draw_life == call_life();
+#else
+    return true;
+#endif
+}
+
 /*
  * The mic ring went on or off since the picture on the panel was drawn, and
  * no newer one has come to carry it (a stream stalls, or waits for a
  * keyframe after a drop; it could stay half drawn while the mic records):
- * draw that picture again, with the ring as it is now. Only
+ * draw that picture again, with the ring as it is now. Where publication is
+ * guarded, the same for a call's controls drawn on it (a mute, a card), and
+ * the redraw counts as that picture with them (redraw_present). Only
  * while the decoder is idle (both slots free: nothing writes a picture) and
  * the picture's buffer is still the drawn one: no decode began since it (a
  * decoder may write its next picture into any buffer it owns). A UI
  * stream's picture is drawn again by ring_repaint. The show task's.
  */
+#if VIDEO_PUBLISH_GUARD
+static uint32_t overlay_gen(void);
+static bool presented_controls_stale(void);
+static void redraw_present(const slot_t *sl, const fill_arg_t *a, unsigned pres, uint32_t ogen, bool ovl_known);
+#endif
 static void ring_check(void)
 {
     if (!s_paused || !s_open || s_ui || s_last_k < 0 || s_last_k > 1) {
         return;
     }
     uint32_t g = muse_mic_ring_generation();
-    if (g == s_ring_gen_shown) {
+    bool controls = false;
+#if VIDEO_PUBLISH_GUARD
+    controls = g == s_ring_gen_shown && s_call && presented_controls_stale();
+#endif
+    if (g == s_ring_gen_shown && !controls) {
         return;
     }
     if (s_dec_index != s_shown_dec_index) {
@@ -2152,12 +2435,34 @@ static void ring_check(void)
     }
     if (xSemaphoreTake(s_slots, 0) == pdTRUE) {
         slot_t *sl = &s_slot[s_last_k];
-        if (sl->pic && sl->done && !sl->failed && s_last_arg.s == sl && s_dec_index == s_shown_dec_index) {
+        bool drawable = sl->pic && sl->done && !sl->failed && s_last_arg.s == sl && s_dec_index == s_shown_dec_index;
+#if VIDEO_PUBLISH_GUARD
+        /* As a queued picture: the call's and the stream's on now (a call's start or end, or a newer stream, voids the
+         * cached one), and a failed redraw is its own stream's. Bound to the presentation epoch and the overlay's
+         * state before the draw, as a picture is. */
+        drawable = drawable && sl->call_life == call_life() && sl->stream_gen == s_gen;
+        unsigned pres = atomic_load(&s_pres_epoch);
+        uint32_t ogen = 0;
+        if (drawable) {
+            s_draw_gen = sl->stream_gen;
+            s_draw_life = sl->call_life;
+            ogen = overlay_gen();
+        }
+#endif
+        if (drawable) {
             s_ring_gen_shown = g;
             fill_arg_t a = s_last_arg;
             muse_board->draw_frame(a.x, a.y, a.x + a.out_w, a.y + a.out_h, PIECE_ROWS, fill_piece, &a);
-            ESP_LOGI(TAG, "mic ring %s: picture %u drawn again with it (no newer one yet)", muse_mic_ring_on() ? "on" : "off",
-                     (unsigned)sl->number);
+#if VIDEO_PUBLISH_GUARD
+            redraw_present(sl, &a, pres, ogen, overlay_gen() == ogen);
+#endif
+            if (controls) {
+                ESP_LOGI(TAG, "call controls changed: picture %u drawn again with them (no newer one yet)",
+                         (unsigned)sl->number);
+            } else {
+                ESP_LOGI(TAG, "mic ring %s: picture %u drawn again with it (no newer one yet)",
+                         muse_mic_ring_on() ? "on" : "off", (unsigned)sl->number);
+            }
         }
         xSemaphoreGive(s_slots);
     }
@@ -2234,6 +2539,144 @@ static bool retire_tasks(void)
     return done;
 }
 
+#if VIDEO_PUBLISH_GUARD
+/* A picture drawn whole, of a decode that finished without failing, for the
+ * stream that's on, whose bytes arrived in this call's lifetime, and nothing
+ * has taken the picture away since it was bound to the epoch, before its draw. */
+static bool picture_may_publish(bool streaming, bool open, bool covered, bool drawn, bool decoded,
+                                uint32_t picture_gen, uint32_t current_gen, unsigned bound, unsigned epoch,
+                                bool same_call)
+{
+    return streaming && open && !covered && drawn && decoded && picture_gen == current_gen && bound == epoch &&
+           same_call;
+}
+
+/* What the controls over it may count on (muse_video_call_shown_overlay): a picture drawn whole, of a decode that
+ * finished without failing, whose bytes arrived in this call's lifetime, with nothing taking the picture away since
+ * it was bound but a stop or a new stream of the call, which leave it on the panel (one a newer stream replaced
+ * since its bind presents nothing: its callers keep the presentation as it was). */
+static bool picture_may_present(bool open, bool covered, bool drawn, bool decoded, unsigned bound, unsigned epoch,
+                                bool same_call)
+{
+    return open && !covered && drawn && decoded && bound == epoch && same_call;
+}
+
+/* Closes stream gen if it is still the one on, never one that began meanwhile: begin waits (busy) while the close
+ * runs, so the transports' request and stop, called with the lock released, can't reach a stream started in
+ * between (a close already under way for it is left to finish). life: the call lifetime the close is for, checked
+ * with the stream (0: whatever call is on, as for a failed draw's stream); a call's start or end since makes it void
+ * (*kept, if given), one after this check finds the stream closing. Returns the stream on instead, if another one is
+ * (0: none). */
+static uint32_t retire_gen(uint32_t gen, uint32_t life, bool *kept)
+{
+    task_lock();
+    bool same_call = !life || life == call_life();
+    bool retire = s_open && s_gen == gen && !s_retiring && same_call;
+    if (kept) {
+        *kept = s_open && s_gen == gen && !same_call;
+    }
+    uint32_t other = s_open && s_gen != gen ? s_gen : 0;
+    s_retiring = s_retiring || retire;
+    task_unlock();
+    if (retire) {
+        muse_video_close();
+        task_lock();
+        s_retiring = false;
+        task_unlock();
+    }
+    return other;
+}
+
+/* A draw the board reported failed: once it has returned, the show task
+ * closes the stream it drew for (retire_gen). */
+static void draw_fault_retire(void)
+{
+    if (!s_draw_fault) {
+        return;
+    }
+    s_draw_fault = false;
+    uint32_t other = retire_gen(s_fault_gen, 0, NULL);
+    if (other) {
+        ESP_LOGW(TAG, "a failed draw for stream %u: stream %u is on, left open", (unsigned)s_fault_gen,
+                 (unsigned)other);
+    }
+}
+
+/* The call overlay's state now (vd_overlays' gen). */
+static uint32_t overlay_gen(void)
+{
+    muse_board_win_t r[VD_ORECT_MAX];
+    uint8_t kind[VD_ORECT_MAX];
+    uint32_t sgen, ogen;
+    (void)vd_overlays(r, kind, &sgen, &ogen);
+    return ogen;
+}
+
+/* The call's picture presented on the panel was drawn with the controls over it as they no longer are (a mute, a
+ * card), or while they changed: false with nothing presented. */
+static bool presented_controls_stale(void)
+{
+    unsigned pres = atomic_load(&s_pres_shown);
+    if (!pres || pres != atomic_load(&s_pres_epoch)) {
+        return false;
+    }
+    uint32_t ogen = overlay_gen();
+    return atomic_load(&s_pres_ovl_pub) != pres || atomic_load(&s_pres_ovl) != ogen;
+}
+
+/* ring_check drew the presented picture again at a (its picture's window), bound to epoch pres with the overlay's
+ * state ogen, ovl_known if unchanged by the draw's end: with the frame path's checks (the stream and the call it is
+ * for, nothing taking the picture away since the bind, no failed draw), the controls it drew count, as a new
+ * picture's would; else it replaced the picture presented. A newer stream since the pick leaves the presentation as it
+ * was: the board drew nothing (draw_current), or, if the stream landed after the board's check, the same picture with
+ * the controls as they are; the last presentation's controls, stale or not, then decide (held_controls_stale). The
+ * picture's clock and the A/V anchor stay its own. */
+static void redraw_present(const slot_t *sl, const fill_arg_t *a, unsigned pres, uint32_t ogen, bool ovl_known)
+{
+    task_lock();
+    if (sl->stream_gen == s_gen) {
+        if (picture_may_present(s_open, held(), !s_draw_fault, !sl->failed, pres, atomic_load(&s_pres_epoch),
+                                sl->call_life == call_life())) {
+            atomic_store(&s_pres_win_x, (unsigned)a->x << 16 | (unsigned)(a->x + a->out_w));
+            atomic_store(&s_pres_win_y, (unsigned)a->y << 16 | (unsigned)(a->y + a->out_h));
+            if (ovl_known) {
+                atomic_store(&s_pres_ovl, ogen);
+            }
+            atomic_store(&s_pres_ovl_pub, ovl_known ? pres : 0u);
+            atomic_store(&s_pres_shown, pres);
+        } else {
+            visible_drop();
+        }
+    }
+    task_unlock();
+}
+
+/* A picture of the call on now failed as it was drawn, the panel is still video's with nothing presented since
+ * (s_late_fail_life; a newer stream of the call changes nothing), and none is on its way (both slots free: nothing
+ * decodes, nothing waits to be drawn): nothing can carry the controls painted on the panel. */
+static bool late_fail_held(void)
+{
+    return s_late_fail_life && s_late_fail_life == call_life() && uxSemaphoreGetCount(s_slots) == 2;
+}
+
+/* The call's picture held on the panel, no longer moving (its stream stopped, or a new stream's first picture isn't
+ * drawn yet), or moving with nothing on its way after a decode that left no picture (a failed one, its stream waiting
+ * for a keyframe: ring_check can't draw it again), was drawn with the controls over it as they no longer are (a mute,
+ * a card), or failed as it was drawn (late_fail_held): nothing can draw that picture again, so Muse takes its place,
+ * with the call's own controls (show task). */
+static bool held_controls_stale(void)
+{
+    if (late_fail_held()) {
+        return true;
+    }
+    if (atomic_load(&s_vis_shown) == atomic_load(&s_vis_epoch) &&
+        (s_dec_index == s_shown_dec_index || uxSemaphoreGetCount(s_slots) != 2)) {
+        return false;   /* the moving video: its next picture carries them (or ring_check, if none comes) */
+    }
+    return presented_controls_stale();
+}
+#endif
+
 static void show_task(void *arg)
 {
     (void)arg;
@@ -2243,6 +2686,11 @@ static void show_task(void *arg)
     bool was_held = false;   /* the passcode keypad covered the UI picture (muse_video_set_hold) */
     for (;;) {
         s_show_stage = 0;
+#if VIDEO_PUBLISH_GUARD
+        draw_fault_retire();   /* a repaint or still since the last pass that failed */
+        s_draw_gen = s_gen;    /* what this pass's repaints draw for */
+        s_draw_life = call_life();
+#endif
         if (s_paused && held()) {
             pause_lvgl(false);   /* the lock takes the screen at once, even with pictures still queued */
         }
@@ -2305,11 +2753,17 @@ static void show_task(void *arg)
              * after the stop (a size change's stop and new start fits in
              * it: no face flashing up), then Muse. With a stream on (open
              * and quiet, or a new start after the stop) the stall is the
-             * picture clock's, STALL_US. */
+             * picture clock's, STALL_US. Either way Muse takes the held
+             * picture's place at once when the controls drawn on it are
+             * out of date (held_controls_stale). */
             int64_t stop_t = s_call_stop_t;
             bool stopped = !s_streaming && stop_t;
+            bool stale = false;
+#if VIDEO_PUBLISH_GUARD
+            stale = s_call && !s_ui && held_controls_stale();
+#endif
             bool call_stall = s_call && !s_call_cover && shown &&
-                              (stopped ? now_t - stop_t > CALL_STOP_HOLD_US : now_t - shown > STALL_US);
+                              (stale || (stopped ? now_t - stop_t > CALL_STOP_HOLD_US : now_t - shown > STALL_US));
             /* Until then the ended stream's picture stays, unless the mic
              * ring changed meanwhile: the decoder's pictures are gone
              * (ring_check can't draw it again), so the UI takes the screen
@@ -2317,7 +2771,14 @@ static void show_task(void *arg)
             bool call_hold = s_call && !s_ui && s_open && !s_call_cover && shown && !call_stall &&
                              muse_mic_ring_generation() == s_ring_gen_shown;
             if (call_stall && !s_call_stalled) {
-                if (stopped) {
+#if VIDEO_PUBLISH_GUARD
+                if (stale && late_fail_held()) {
+                    ESP_LOGI(TAG, "call: its picture's decode failed mid-draw: Muse in its place until a picture");
+                } else
+#endif
+                if (stale) {
+                    ESP_LOGI(TAG, "call: its controls changed over the held picture: Muse in its place until a picture");
+                } else if (stopped) {
                     ESP_LOGW(TAG, "call: the phone stopped its video %u ms ago: Muse in its place until a picture",
                              (unsigned)((now_t - stop_t) / 1000));
                 } else {
@@ -2327,7 +2788,8 @@ static void show_task(void *arg)
                 s_call_stalled = true;
             }
             bool stalled = !s_ui && (s_call ? call_stall : (!shown || esp_timer_get_time() - shown > STALL_US));
-            if (s_paused && ((!s_streaming && !call_hold) || !s_open || stalled || held())) {
+            bool yield = !s_ui && call_changed_unshown();   /* a new call's own picture not on yet */
+            if (s_paused && ((!s_streaming && !call_hold) || !s_open || yield || stalled || held())) {
                 s_show_stage = 8;
                 s_stage_t = esp_timer_get_time();
                 if (s_streaming && s_open) {
@@ -2434,7 +2896,26 @@ static void show_task(void *arg)
                 }
             }
         }
+#if VIDEO_PUBLISH_GUARD
+        /* Bound to its context before it's drawn: whatever takes the picture
+         * away from here on (a lock or keypad, a stall, a close, a new stream
+         * or call) wins over its publication, even if undone before then. */
+        draw_fault_retire();   /* a repaint's failure since the top of this pass: its own stream's, first */
+        unsigned vis = atomic_load(&s_vis_epoch);
+        unsigned pres = atomic_load(&s_pres_epoch);   /* after vis: claimed below means presented too */
+        s_draw_gen = sl->stream_gen;
+        s_draw_life = sl->call_life;
+        uint32_t ovl_gen = 0;
+        bool ovl_known = false;
+        uint32_t life = call_life();
+        bool same_call = sl->call_life == life;   /* else it arrived before a call's start or end: retired */
+#endif
         bool drawable = sl->pic && !sl->failed && s_open && !held();   /* locked: dropped, never woken for */
+#if VIDEO_PUBLISH_GUARD
+        /* ...and of the stream on now: a frame popped before a replacement stream, stamped after a call boundary,
+         * gets the new call's lifetime (frame_life knows only the stream it last marked) but never its panel. */
+        drawable = drawable && same_call && sl->stream_gen == s_gen;
+#endif
         /* The screen may have gone dark (or never woken) before the stream:
          * wake it, and draw only once the UI has been through a frame awake
          * (it turns the panel on there; pausing LVGL before that hangs). */
@@ -2628,6 +3109,10 @@ static void show_task(void *arg)
             s_vd_capture = false;
             /* Anything that showed during the draw is on it too (drawn into the pieces after it showed). */
             int norect2 = norect + vd_overlays(orect + norect, okind + norect, &sgen2, &ogen2);
+#if VIDEO_PUBLISH_GUARD
+            ovl_gen = ogen;
+            ovl_known = ogen2 == ogen;   /* one overlay state on every piece */
+#endif
             vd_drawn(sl, &a, writes, nwin != 0, s_ring_gen_shown, ring_on, orect, okind, norect2, sgen, ogen,
                      sgen2 != sgen || ogen2 != ogen);
             vd_adapt(nwin);
@@ -2684,22 +3169,74 @@ static void show_task(void *arg)
         }
         const slot_t done_sl = *sl;   /* read before the slot goes back: the decode task may refill it at once */
         xSemaphoreGive(s_slots);
+#if VIDEO_PUBLISH_GUARD
+        /* draw_frame is void: a failed draw reports itself to this task
+         * (muse_video_draw_failed). Never claim a picture for it, a failed
+         * decode, a close, a new stream or anything else that took the
+         * picture away since it was bound. Begin/replacement uses task_lock
+         * too; transport callbacks run with it released (draw_fault_retire). */
+        task_lock();
+        bool call_now = done_sl.call_life == call_life();   /* its call still the one on now */
+        /* A newer stream since the bind leaves the presentation as it was (redraw_present's rule): the board drew
+         * nothing (muse_video_draw_current) or, if the stream landed after its check, this picture with controls no
+         * older than the presented one's. The last presentation's controls, stale or not, then decide
+         * (held_controls_stale). */
+        if (done_sl.stream_gen == s_gen) {
+            /* Nothing over it since its bind but a stop of its stream, and the board's draw didn't fail. */
+            bool stands = picture_may_present(s_open, held(), !s_draw_fault, true, pres, atomic_load(&s_pres_epoch),
+                                              call_now);
+            if (stands && !done_sl.failed) {
+                /* On the panel whole for this call: the controls drawn on it count, claimed below or not (in the
+                 * reverse order of the reads). */
+                atomic_store(&s_pres_win_x, (unsigned)s_win_x1 << 16 | (unsigned)s_win_x2);
+                atomic_store(&s_pres_win_y, (unsigned)s_win_y1 << 16 | (unsigned)s_win_y2);
+                if (ovl_known) {
+                    atomic_store(&s_pres_ovl, ovl_gen);
+                }
+                atomic_store(&s_pres_ovl_pub, ovl_known ? pres : 0u);
+                atomic_store(&s_pres_shown, pres);
+                s_late_fail_life = 0;
+            } else {
+                visible_drop();   /* what it drew, whole or not, replaced the picture presented before */
+                if (stands) {
+                    /* ...and only its decode failed, after it began drawing: Mic and End on it count for nothing. */
+                    s_late_fail_life = done_sl.call_life;
+                }
+            }
+        }
+        if (!picture_may_publish(s_streaming, s_open, held(), !s_draw_fault, !done_sl.failed, done_sl.stream_gen,
+                                 s_gen, vis, atomic_load(&s_vis_epoch), call_now)) {
+            moving_drop();   /* what it drew, whole or not, replaced the picture claimed before */
+            s_last_k = -1;
+            s_shown32_ok = false;
+            s_dropped++;
+            task_unlock();
+            draw_fault_retire();
+            continue;
+        }
+        atomic_store(&s_vis_shown, vis);   /* drawn whole (draw_frame drains) for the stream that's on */
+#endif
         s_shown++;
-        s_call_cover = false;   /* the call's first picture replaces the calling screen */
-        s_call_fail = NULL;
-        s_call_stalled = false;   /* pictures again: the view is back */
         LCT_MARK(MG_LCT_T9_SHOWN);
         int64_t now = esp_timer_get_time();
         s_last_number = done_sl.number;
         s_last_shown_t = now;
+#if VIDEO_PUBLISH_GUARD
+        commit_call_picture(done_sl.call_life, now, s_streaming, s_ui ? NULL : &done_sl.number32);
+        task_unlock();
+#else
         if (!s_ui) {
             s_shown32 = done_sl.number32;   /* drawn: on the panel from now (the A/V anchor waits for it) */
             s_shown32_ok = true;
         }
+        s_call_cover = false;   /* the call's first picture replaces the calling screen */
+        s_call_fail = NULL;
+        s_call_stalled = false;   /* pictures again: the view is back */
         s_call_shown_t = now;
         if (s_streaming) {
             s_call_stop_t = 0;   /* a picture of a stream that's on (not the stopped one's last, still decoding) */
         }
+#endif
         static int64_t last_shown;
         if (last_shown && now - last_shown < 1000000) {
             uint32_t gap = (uint32_t)(now - last_shown);
@@ -2993,6 +3530,26 @@ static int64_t pace_decoded(int64_t due)
     return due;
 }
 
+#if VIDEO_PUBLISH_GUARD
+/* A frame of n bytes the transport flags a keyframe (two: two bands, a little-endian length, then the top band's
+ * access unit, then the bottom's), for codec: whether it predicts from nothing before it by the decoder's own reading,
+ * so a call's first picture on a stream that outlived the last call never depends on that call's. H.264: an IDR
+ * picture in every band (muse_vdec_h264_idr). VP8's flag is the frame's own (the ring checks it against the frame
+ * tag). */
+static bool frame_independent(uint8_t codec, const uint8_t *au, int32_t n, bool two)
+{
+    if (codec != MUSE_VIDEO_CODEC_H264) {
+        return true;
+    }
+    if (!two) {
+        return muse_vdec_h264_idr(au, (uint32_t)n);
+    }
+    uint32_t len0 = n >= 4 ? (uint32_t)(au[0] | au[1] << 8 | au[2] << 16 | (uint32_t)au[3] << 24) : UINT32_MAX;
+    return len0 <= (uint32_t)n - 4 && muse_vdec_h264_idr(au + 4, len0) &&
+           muse_vdec_h264_idr(au + 4 + len0, (uint32_t)n - 4 - len0);
+}
+#endif
+
 /* Both pictures back from the show task (it may still be drawing one), saying so while it takes long. */
 static void take_both_slots(void)
 {
@@ -3053,6 +3610,10 @@ static void decode_task(void *arg)
     muse_vgate_t gate = { 0 };   /* which frames decode, when to ask for a keyframe */
     bool waited = false;         /* the ring had no whole frame since the last one taken (the lip-sync floor) */
     muse_vgate_start(&gate);
+#if VIDEO_PUBLISH_GUARD
+    uint32_t dec_life = 0;       /* the call lifetime the decoder's frames arrived in (frame_life) */
+    bool fresh = false;          /* a call boundary passed and no picture has come since (frame_independent) */
+#endif
     int next_slot = 0;
     int64_t stat_t = 0;
     uint32_t dec_us_sum = 0, dec_us_max = 0, dec_n = 0, bytes = 0;
@@ -3117,6 +3678,10 @@ static void decode_task(void *arg)
                 continue;
             }
             muse_vgate_start(&gate);
+#if VIDEO_PUBLISH_GUARD
+            dec_life = call_life();
+            fresh = false;   /* a new decoder holds nothing of an older call's */
+#endif
             s_pace_base = 0;
             log_memory("decoding");
             dec_us_sum = dec_us_max = dec_n = bytes = 0;
@@ -3137,6 +3702,9 @@ static void decode_task(void *arg)
         muse_vstream_t *vs = s_tp->ring;
         muse_vframe_t fr;
         int32_t n = muse_vstream_pop(vs, s_au, AU_MAX, &fr);
+#if VIDEO_PUBLISH_GUARD
+        uint32_t first = n > 0 ? frame_start(vs, n) : vs->tail;   /* where this frame's bytes start, past any skip */
+#endif
         video_tick(esp_timer_get_time());
         if (n == 0) {
             waited = true;   /* no whole frame yet: keeping up */
@@ -3183,6 +3751,18 @@ static void decode_task(void *arg)
             continue;
         }
         bool key = n > 0 && (fr.flags & MUSE_VIDEO_FRAME_KEY);
+#if VIDEO_PUBLISH_GUARD
+        /* Its bytes arrived in another call lifetime than the decoder's last frame's (a call started or ended and
+         * the stream went on): the new call's pictures start at a keyframe, never predicted from the old call's, and
+         * until one has made a picture a keyframe is one only by the decoder's own reading, not the flag alone. */
+        uint32_t life = frame_life(gen, first);
+        if (life != dec_life) {
+            dec_life = life;
+            muse_vgate_lost(&gate);
+            fresh = true;
+        }
+        key = key && (!fresh || frame_independent(s_params.codec, s_au, n, fr.bands == 2 && s_band_task));
+#endif
         bool ask;
         if (!muse_vgate_take(&gate, n, key, fr.after_gap, fr.number, now, &ask)) {
             /* A gap (bytes lost, or a frame number skipped), or waiting for
@@ -3329,6 +3909,10 @@ static void decode_task(void *arg)
         }
         slot_t *sl = &s_slot[next_slot];
         sl->dec_index = ++s_dec_index;
+#if VIDEO_PUBLISH_GUARD
+        sl->stream_gen = gen;
+        sl->call_life = life;
+#endif
         sl->pic = NULL;
         sl->rows = 0;
         sl->pic1 = NULL;
@@ -3472,6 +4056,9 @@ static void decode_task(void *arg)
         if (!got) {
             continue;
         }
+#if VIDEO_PUBLISH_GUARD
+        fresh = false;   /* the new call's first picture, from an independent one: what follows predicts from it */
+#endif
         LCT_MARK(MG_LCT_T8D_DECODED);
         if (key && !s_ui) {
             /* Keyframes are few in video: each one's decode time, to tell the
@@ -3782,6 +4369,11 @@ static bool begin_locked(const muse_video_transport_t *t, const muse_video_param
     if (!muse_video_supported()) {
         return false;
     }
+#if VIDEO_PUBLISH_GUARD
+    if (s_retiring) {
+        return false;   /* a failed draw's stream is closing: the client hears busy and asks again */
+    }
+#endif
     if (!start_tasks_locked()) {
         if (s_call) s_call_fail = "Video unavailable: low memory";   /* said on the call screen */
         return false;
@@ -3822,6 +4414,7 @@ static bool begin_locked(const muse_video_transport_t *t, const muse_video_param
     t->ring->codec = vp->codec;   /* how the ring tells a frame from noise */
     t->ring->bands = vp->tiles == 2 && s_band_task ? 2 : 1;   /* and in which layout (muse_vframe_t.bands) */
     s_gen++;
+    moving_drop();   /* a new stream: not moving video until its own first picture (the call's last one stays up) */
     s_shown = s_dropped = 0;
     s_last_shown_t = 0;
     s_open = true;   /* a client may start one without the menu: show it */
@@ -3851,6 +4444,9 @@ void muse_video_set_hold(bool hold)
 {
     if (hold != s_hold) {
         s_hold = hold;
+        if (hold) {
+            visible_drop();
+        }
         ESP_LOGI(TAG, "%s", hold ? "held: locked (shown once unlocked, if still live)" : "no longer held");
         notify_video();   /* the show task gives the screen back (or takes it) */
     }
@@ -3860,6 +4456,9 @@ void muse_video_set_cover(bool cover)
 {
     if (cover != s_cover) {
         s_cover = cover;
+        if (cover) {
+            visible_drop();
+        }
         ESP_LOGI(TAG, "%s", cover ? "held: a passcode keypad is up" : "keypad closed");
         notify_video();   /* the show task gives the screen back (or takes it) */
     }
@@ -3889,6 +4488,7 @@ void muse_video_end(const muse_video_transport_t *t)
         s_call_stop_t = esp_timer_get_time();   /* the client stopped the call's video */
     }
     s_streaming = false;
+    moving_drop();   /* stopped: its last picture isn't moving video (it stays up, its controls with it) */
     notify_video();
 }
 
@@ -3918,14 +4518,22 @@ void muse_video_call(muse_video_call_t state)
 {
     bool was = s_call;
     s_call = state != MUSE_VIDEO_CALL_NONE;
-    if (!was && s_call && state == MUSE_VIDEO_CALL_CALLING) {
-        s_call_cover = true;   /* until the call's first picture (show task) */
-    }
+    bool calling = !was && s_call && state == MUSE_VIDEO_CALL_CALLING;   /* its screen until its first picture */
     if (!was || !s_call) {
+#if VIDEO_PUBLISH_GUARD
+        /* Frames that arrived before this are the old call's (and its handback starts); no older picture's commit
+         * comes after this step, and no current picture's publication is revoked after it. */
+        call_life_begin(s_gen, calling);
+#else
         s_call_fail = NULL;
         s_call_stalled = false;
         s_call_shown_t = 0;
         s_call_stop_t = 0;
+        if (calling) {
+            s_call_cover = true;
+        }
+        visible_drop();   /* a call that starts or ends shows no picture of its own yet */
+#endif
     }
     if (!s_call) {
         s_call_cover = false;
@@ -3958,13 +4566,47 @@ uint32_t muse_video_gen(void)
     return s_gen;
 }
 
-void muse_video_close_gen(uint32_t gen)
+uint32_t muse_video_call_life(void)
 {
+#if VIDEO_PUBLISH_GUARD
+    return call_life();
+#else
+    return 0;
+#endif
+}
+
+void muse_video_close_gen(uint32_t gen, uint32_t life)
+{
+#if VIDEO_PUBLISH_GUARD
+    /* (The input task's deferred End, beside a stream or a call starting on the BLE side.) */
+    bool kept = false;
+    uint32_t other = retire_gen(gen, life, &kept);
+    if (other) {
+        ESP_LOGI(TAG, "a close for stream %u: stream %u is on, left open", (unsigned)gen, (unsigned)other);
+    } else if (kept) {
+        ESP_LOGI(TAG, "a close for stream %u: a call started since keeps it, left open", (unsigned)gen);
+    }
+#else
+    (void)life;
     if (!s_open || gen != s_gen) {
         if (s_open) ESP_LOGI(TAG, "a close for stream %u: stream %u is on, left open", (unsigned)gen, (unsigned)s_gen);
         return;
     }
     muse_video_close();
+#endif
+}
+
+void muse_video_draw_failed(void)
+{
+#if VIDEO_PUBLISH_GUARD
+    visible_drop();         /* at once: the panel may hold a torn picture */
+    if (!s_draw_fault) {
+        s_fault_gen = s_draw_gen;   /* the stream this draw was for */
+    }
+    s_draw_fault = true;    /* the show task's own draw: it closes that stream once the draw returns */
+#else
+    muse_video_close();
+#endif
 }
 
 void muse_video_close(void)
@@ -3975,6 +4617,7 @@ void muse_video_close(void)
     ESP_LOGI(TAG, "view closed");
     s_open = false;
     s_view = false;
+    visible_drop();
     for (int i = 0; i < s_ntransports; i++) {
         if (s_transports[i]->request) {
             s_transports[i]->request(false);   /* the clients stop */
@@ -4029,6 +4672,7 @@ bool muse_video_tick(void)
      * UI's tick has to reach it (its tap shows the controls). */
     /* stalled: the face has the screen; held: the locked face has it. */
     bool open = s_open && !s_call_cover && !s_call_stalled && !held();
+    open = open && !call_view_yields();   /* a new call with no picture yet: its controls (muse_call_tick) have it */
     if (lv_obj_has_flag(s_root, LV_OBJ_FLAG_HIDDEN) == open) {
         lv_obj_set_flag(s_root, LV_OBJ_FLAG_HIDDEN, !open);
         if (open) {

@@ -29,7 +29,7 @@
  * update card never goes dark. An injected touch (a bench press: muse_touch_real() false) confirms nothing, a
  * setup's, a re-setup's or the update's, in a release build (this one: no test or automation image). While the
  * video view is open over the update card, the card isn't on show: neither its tap nor the board's key confirms the
- * update. Built with CONFIG_MUSE_GADGET_BLE_AUDIO, the BLE gadget's UI, and CONFIG_MUSE_VIDEO; their update, press
+ * update; a renderer that takes the panel (muse_ui_prompts_covered) disarms both prompts at once. Built with CONFIG_MUSE_GADGET_BLE_AUDIO, the BLE gadget's UI, and CONFIG_MUSE_VIDEO; their update, press
  * and video state are the fakes below.
  */
 #undef NDEBUG
@@ -116,6 +116,7 @@ void muse_local_press_cancel(const char *what, uint32_t up_seq)
  * to the chrome as on the gadget. */
 static bool video_open;
 bool muse_video_is_open(void) { return video_open; }
+bool muse_video_covers_ui(void) { return video_open; }   /* as on a board whose view covers the UI while open */
 bool muse_video_tick(void) { return false; }
 
 static lv_point_t finger;
@@ -564,6 +565,46 @@ int main(int argc, char **argv)
         assert(not_now() && confirms == 0);
     }
     s_touch_real = true;
+    /* A renderer takes the panel (the Stack-Chan's video bridge, muse_ui_prompts_covered: the LVGL lock held, so
+     * LVGL's tick isn't running): an armed prompt and a finger down on its Confirm go at once; back, the prompt arms
+     * only from a frame drawn after, and only a new tap confirms. The setup prompt, then the update card. */
+    sim_services_set_link_state(MUSE_LINK_ONLINE);
+    chrome();
+    sim_services_set_link_state(MUSE_LINK_CONFIRM);
+    chrome();
+    assert(muse_link_prompt_armed());
+    confirms = 0;
+    disc_center(&x, &y);
+    touch(x, y, true);
+    touch(x, y, true);
+    muse_ui_prompts_covered();
+    assert(!muse_link_prompt_armed());
+    touch(x, y, false);
+    tap(x, y);
+    assert(confirms == 0);
+    chrome();
+    assert(muse_link_prompt_armed());
+    tap(x, y);
+    assert(confirms == 1);
+    sim_services_set_link_state(MUSE_LINK_ONLINE);
+    chrome();
+    s_upd_state = MG_BLE_UPDATE_UI_ASK;
+    ask();
+    chrome();
+    int noted = notes;
+    assert(muse_ui_update_prompt_shown() && s_prompting);
+    disc_center(&x, &y);
+    touch(x, y, true);
+    touch(x, y, true);
+    muse_ui_prompts_covered();
+    assert(!muse_ui_update_prompt_shown());
+    touch(x, y, false);
+    tap(x, y);
+    assert(notes == noted && s_prompting);
+    chrome();
+    assert(muse_ui_update_prompt_shown());
+    tap(x, y);
+    assert(notes == noted + 1 && !s_prompting && confirms == 1);
     puts("PASS confirm disc");
     return 0;
 }

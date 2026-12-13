@@ -29,6 +29,10 @@
 
 #include "muse_touch.h"
 #include "muse_touch_log.h"
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+#include "muse_lang.h"
+#include "muse_stackchan_video.h"
+#endif
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -55,6 +59,9 @@
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_ui.h"
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+#include "muse_stackchan_call_hud.h"
+#endif
 #if CONFIG_MUSE_VIDEO
 #include "muse_mic_ring.h"
 #include "muse_video.h"
@@ -88,9 +95,12 @@ static volatile int64_t s_ended_us;   /* when the last call ended (muse_call_end
 static volatile int64_t s_live_us;
 /* No answer (30 s) and the connecting backstop (60 s): muse_call_backstop.h. */
 static muse_call_timers_t s_timers;
-/* The call ended: muse_call_poll closes its video, the stream that was on then (muse_video_gen() + 1; 0: none).
- * A newer call or stream makes it void: a late close never ends what came after. */
-static volatile uint32_t s_close_gen;
+/* The call ended: muse_call_poll closes its video, the stream that was on then (muse_video_gen() + 1; 0: none),
+ * while the call lifetime is still the one that began with the end (s_close_life, written first), both taken at the
+ * end, before NONE is published (set_phase). A newer call or stream before the close makes it void: a late close
+ * never ends what came after, a stream a new call kept included; a call that starts while the close is already under
+ * way finds that stream closing. */
+static volatile uint32_t s_close_gen, s_close_life;
 static volatile bool s_check_volume;  /* the call started: muse_call_poll raises a silent speaker */
 static volatile int64_t s_controls_until_us;   /* the controls show until then */
 static volatile int64_t s_hint_until_us;       /* ...and the hint line in them */
@@ -118,6 +128,41 @@ static int64_t now_us(void)
 {
     return esp_timer_get_time();
 }
+
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+/* Low bit is call-mic mute; upper bits are the cancellation generation.
+ * A toggle and its revocation commit together, never into a replacement call. */
+static atomic_uint s_local_context;
+/* Touch reads when the generation last moved: a call-face touch counts only
+ * from a contact that started after it (muse_touch_contact_fresh). */
+static atomic_uint s_local_reads;
+#endif
+uint32_t muse_call_generation(void)
+{
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    return atomic_load(&s_local_context) >> 1;
+#else
+    return 0;
+#endif
+}
+
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+static void local_context_revoke(void)
+{
+    atomic_store(&s_local_reads, muse_touch_reads());
+    atomic_fetch_add(&s_local_context, 2);
+}
+
+static void local_context_phase(bool reset_mic)
+{
+    atomic_store(&s_local_reads, muse_touch_reads());
+    unsigned old = atomic_load(&s_local_context), next;
+    do {
+        next = old + 2u;
+        if (reset_mic) next &= ~1u;   /* a new call's Mic starts on */
+    } while (!atomic_compare_exchange_weak(&s_local_context, &old, next));
+}
+#endif
 
 static muse_call_phase_t call_phase(void)
 {
@@ -159,6 +204,11 @@ static void set_phase(muse_call_phase_t phase)
     static muse_call_video_met_t s_vm;
     muse_call_phase_t was = call_phase();
     if (phase != was) {
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+        /* Revoke before phase publication. Only a start clears the mute: an ended call keeps it until NONE is
+         * published, so a muted call's Mic never reads on (outside a call it reads off anyway). */
+        local_context_phase(was == MUSE_CALL_NONE);
+#endif
         ESP_LOGI(TAG, "%s -> %s", muse_call_phase_name(was), muse_call_phase_name(phase));
         bool starts = (phase == MUSE_CALL_CONNECTING || phase == MUSE_CALL_LIVE) &&
                       (was == MUSE_CALL_NONE || was == MUSE_CALL_ASKED);
@@ -184,6 +234,12 @@ static void set_phase(muse_call_phase_t phase)
         muse_video_call(phase == MUSE_CALL_NONE ? MUSE_VIDEO_CALL_NONE
                         : phase == MUSE_CALL_LIVE ? MUSE_VIDEO_CALL_LIVE
                                                   : MUSE_VIDEO_CALL_CALLING);
+        if (phase == MUSE_CALL_NONE) {
+            /* Its deferred close (finish): the lifetime this end just began and the stream on now, taken before NONE
+             * is published, so a call that starts after it is never taken for the ended one. */
+            s_close_life = muse_video_call_life();
+            s_close_gen = muse_video_gen() + 1;
+        }
 #endif
         if (phase == MUSE_CALL_NONE) {
             muse_subs_call_end();   /* the subtitles go with the call */
@@ -250,15 +306,12 @@ int muse_call_volume(void)
 static const char *volatile s_banner;
 static volatile int64_t s_banner_until_us;
 
-/* Over, from either side: back to the face, with its banner. why: what ended
+/* Over, from either side: back to the face, with its banner (set_phase takes its video's close). why: what ended
  * it, for the call timeline's summary (mg.lct end=). */
 static void finish(const char *banner, int ms, const char *why)
 {
     set_phase(MUSE_CALL_NONE);
     mg_lct_end_why(why);
-#if CONFIG_MUSE_VIDEO
-    s_close_gen = muse_video_gen() + 1;
-#endif
     if (banner) {
         s_banner = banner;
         s_banner_until_us = now_us() + ms * 1000LL;
@@ -339,6 +392,9 @@ void muse_call_end_from(const char *why)
         return;
     }
     ESP_LOGI(TAG, "end (%s)", why);
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    local_context_revoke();
+#endif
     mg_ble_live_call(false);
     finish("Call ended", BANNER_ENDED_MS, why);   /* closes here even if the phone never answers */
 }
@@ -358,6 +414,9 @@ void muse_call_end_touch(const char *why, int x, int y, uint32_t hold_ms)
     muse_touch_tag(tag, sizeof(tag), x, y, hold_ms);
     snprintf(s_end_tag, sizeof(s_end_tag), "%s %s", why, tag);
     ESP_LOGI(TAG, "end (%s) %s", why, detail);
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    local_context_revoke();
+#endif
     mg_ble_live_call(false);
     finish("Call ended", BANNER_ENDED_MS, s_end_tag);
 }
@@ -419,6 +478,7 @@ static void held_teardown(void)
     mg_ble_live_call_held(false);
     muse_subs_call_end();
 #if CONFIG_MUSE_VIDEO
+    s_close_life = muse_video_call_life();
     s_close_gen = muse_video_gen() + 1;
 #endif
 }
@@ -437,6 +497,9 @@ static void held_poll(void)
     } else if (now_us() - s_held_us >= HELD_DECLINE_US) {
         held_teardown();
         ESP_LOGW(TAG, "a call from the phone, still locked after 60 s: declined");
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+        local_context_revoke();
+#endif
         mg_ble_live_call(false);
     }
 }
@@ -497,6 +560,9 @@ static void client_state(uint8_t state, bool unproven)
         if (ui_stream_on()) {
             /* The phone started one anyway: ask it to end it (busy). */
             ESP_LOGW(TAG, "live call refused: a UI stream is on");
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+            local_context_revoke();
+#endif
             mg_ble_live_call(false);
             break;
         }
@@ -507,6 +573,9 @@ static void client_state(uint8_t state, bool unproven)
     case mg_live_call_state_live:
         if (call_phase() == MUSE_CALL_NONE && ui_stream_on()) {
             ESP_LOGW(TAG, "live call refused: a UI stream is on");
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+            local_context_revoke();
+#endif
             mg_ble_live_call(false);
             break;
         }
@@ -669,6 +738,9 @@ void muse_call_poll(void)
     switch (muse_call_timers_due(&s_timers, phase == MUSE_CALL_ASKED, phase == MUSE_CALL_CONNECTING, now_us())) {
     case MUSE_CALL_DUE_NO_ANSWER:
         ESP_LOGW(TAG, "no answer from the phone");
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+        local_context_revoke();
+#endif
         mg_ble_live_call(false);
         finish("No answer", BANNER_PROBLEM_MS, "timeout");
         break;
@@ -678,6 +750,9 @@ void muse_call_poll(void)
          * end is ([live_call, end]: the phone cancels its connect), with the
          * failure's banner for 3 s, then home. */
         ESP_LOGW(TAG, "connecting for 60 s with nothing newer from the phone: ending the call");
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+        local_context_revoke();
+#endif
         mg_ble_live_call(false);
         finish("Couldn't start the call", BANNER_PROBLEM_MS, "connecting backstop");
         break;
@@ -695,9 +770,13 @@ void muse_call_poll(void)
     }
     uint32_t close_gen = s_close_gen;
     if (close_gen) {
+        uint32_t close_life = s_close_life;
         s_close_gen = 0;
 #if CONFIG_MUSE_VIDEO
-        muse_video_close_gen(close_gen - 1);   /* the call's video goes with it, not a newer stream */
+        /* The call's video goes with it, not a newer stream, nor one a call started since has kept. */
+        muse_video_close_gen(close_gen - 1, close_life);
+#else
+        (void)close_life;
 #endif
     }
 }
@@ -731,6 +810,165 @@ static volatile int64_t s_shown_down_us;
 /* A card that asks for a press or a code is up (muse_call_card): the controls stay off it. */
 static volatile bool s_card;
 
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+static volatile unsigned s_card_seq;   /* cards up and down so far: part of the HUD's overlay epoch */
+/* End is on show for any call on the screen, a central's unproven one
+ * included, as on every other board; Mic only for the owner's call. A card
+ * that asks for a press takes their place, unless the call's video draws over
+ * it: the card is hidden there and disarmed, and Mic and End stay on the video. */
+static bool stackchan_end_shown(void)
+{
+    bool covered = false;
+#if CONFIG_MUSE_VIDEO
+    covered = muse_video_drawing();
+#endif
+    return call_phase() != MUSE_CALL_NONE && (!s_card || covered) && !muse_passcode_locked() && !muse_state_asleep();
+}
+
+static bool stackchan_controls_shown(void)
+{
+    return stackchan_end_shown() && muse_call_owner_active();
+}
+
+/* The HUD control at x, y as it shows now. */
+static muse_stackchan_call_hit_t stackchan_hit(int x, int y)
+{
+    muse_stackchan_call_hit_t hit = stackchan_end_shown() ? muse_stackchan_call_hit(x, y, muse_board->width)
+                                                          : MUSE_STACKCHAN_CALL_HIT_NONE;
+    return hit == MUSE_STACKCHAN_CALL_HIT_MIC && !muse_call_owner_active() ? MUSE_STACKCHAN_CALL_HIT_NONE : hit;
+}
+
+#if CONFIG_MUSE_VIDEO
+/* What the HUD shows, as a number that moves on with every change (a call's
+ * phase or mute moves the generation): 0 while it isn't on show. */
+static uint32_t stackchan_hud_epoch(void)
+{
+    if (!stackchan_end_shown()) return 0;
+    uint32_t e = muse_call_generation() * 4u + s_card_seq * 0x9e3779b1u + (muse_call_owner_active() ? 2u : 0u) +
+                 (muse_call_mic_enabled() ? 1u : 0u);
+    return e ? e : 1;
+}
+#endif
+#endif
+
+bool muse_call_mic_enabled(void)
+{
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    return !(atomic_load(&s_local_context) & 1u) && muse_call_owner_active();
+#else
+    return false;
+#endif
+}
+
+bool muse_call_mic_set_enabled(bool on, uint32_t expected_generation, bool real_touch)
+{
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    if (!real_touch || !stackchan_controls_shown() || muse_state_mode(NULL) == MUSE_MODE_OFF) return false;
+    unsigned old = atomic_load(&s_local_context);
+    if ((old >> 1) != expected_generation) return false;
+    unsigned mute = on ? 0u : 1u;
+    if ((old & 1u) == mute) return true;
+    unsigned next = ((old + 2u) & ~1u) | mute;
+    atomic_store(&s_local_reads, muse_touch_reads());
+    /* No UI/BLE wait between the generation check and consent publication.
+     * A replacement call advances this same word, so a stale CAS cannot mute it. */
+    if (!atomic_compare_exchange_strong(&s_local_context, &old, next)) return false;
+    muse_state_nudge();   /* voice/outbox predicate observes mute + new epoch */
+    return true;
+#else
+    (void)on;
+    (void)expected_generation;
+    (void)real_touch;
+    return false;
+#endif
+}
+
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+static lv_obj_t *s_call_mic, *s_call_end, *s_call_mic_slash;
+static int s_call_mic_styled = -1;   /* the Mic colour last set: 1 on, 0 off, -1 none yet */
+/* Each HUD button counts a contact only once it is on the panel in this
+ * showing and call generation: [0] Mic, [1] End. Pending until drawn, marked
+ * at that drawing (muse_stackchan_panel_mark) with who had the panel then
+ * (muse_stackchan_panel_epoch), armed once that drawing is on
+ * the panel (muse_stackchan_panel_seen) at the read count of that observation
+ * (muse_touch_contact_fresh); drawn again when it never got there, or once
+ * video has had the panel since (LVGL keeps its arming through the pause). */
+static struct { bool pending, marked, armed; muse_stackchan_panel_mark_t mark; uint32_t at, panel; } s_hud_arm[2];
+static uint32_t s_hud_arm_gen;
+
+static void stackchan_hud_drawn(lv_event_t *e)
+{
+    unsigned i = lv_event_get_user_data(e) ? 1u : 0u;
+    if (s_hud_arm[i].pending) {
+        s_hud_arm[i].pending = false;
+        s_hud_arm[i].marked = true;
+        s_hud_arm[i].mark = muse_stackchan_panel_mark();   /* in a buffer still: armed once on the panel */
+        s_hud_arm[i].panel = muse_stackchan_panel_epoch();
+    }
+}
+
+static void stackchan_hud_rearm(unsigned i, lv_obj_t *button)
+{
+    s_hud_arm[i].marked = s_hud_arm[i].armed = false;
+    s_hud_arm[i].pending = true;
+    lv_obj_invalidate(button);
+}
+
+static void stackchan_hud_arm_check(unsigned i)
+{
+    if (!s_hud_arm[i].marked) return;
+    int seen = muse_stackchan_panel_seen(s_hud_arm[i].mark);
+    if (seen < 0 || s_hud_arm[i].panel != muse_stackchan_panel_epoch()) {
+        stackchan_hud_rearm(i, i ? s_call_end : s_call_mic);   /* lost, or drawn before video took the panel */
+    } else if (seen > 0 && !s_hud_arm[i].armed) {
+        s_hud_arm[i].armed = true;
+        s_hud_arm[i].at = muse_touch_reads();
+    }
+}
+
+static void stackchan_hud_show(unsigned i, lv_obj_t *button, bool show, bool again)
+{
+    bool was = !lv_obj_has_flag(button, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_flag(button, LV_OBJ_FLAG_HIDDEN, !show);
+    if (!show) {
+        s_hud_arm[i].pending = s_hud_arm[i].marked = s_hud_arm[i].armed = false;
+    } else if (!was || again) {
+        stackchan_hud_rearm(i, button);
+    } else {
+        stackchan_hud_arm_check(i);
+    }
+}
+
+static void stackchan_controls_sync(void)
+{
+    if (!s_call_mic || !s_call_end) return;
+    bool drawing = false;
+#if CONFIG_MUSE_VIDEO
+    drawing = muse_video_drawing();
+#endif
+    bool on = muse_call_mic_enabled();
+    uint32_t gen = muse_call_generation();
+    bool again = gen != s_hud_arm_gen;
+    s_hud_arm_gen = gen;
+    stackchan_hud_show(0, s_call_mic, stackchan_controls_shown() && !drawing, again);
+    stackchan_hud_show(1, s_call_end, stackchan_end_shown() && !drawing, again);
+    if (s_call_mic_styled != (int)on) {   /* LVGL redraws an object at every style set: only on change */
+        lv_obj_set_style_bg_color(s_call_mic, lv_color_hex(on ? 0x1d7954 : 0x3b3647), 0);
+        s_call_mic_styled = on;
+    }
+    lv_obj_set_flag(s_call_mic_slash, LV_OBJ_FLAG_HIDDEN, on);
+    if (!lv_obj_has_flag(s_call_end, LV_OBJ_FLAG_HIDDEN)) {
+        /* Persistent above calling screen; never over direct video. Moved only once something came above them:
+         * each move redraws the whole screen. */
+        int32_t top = (int32_t)lv_obj_get_child_count(lv_obj_get_parent(s_call_end)) - 1;
+        if (lv_obj_get_index(s_call_end) != top || lv_obj_get_index(s_call_mic) != top - 1) {
+            lv_obj_move_foreground(s_call_mic);
+            lv_obj_move_foreground(s_call_end);
+        }
+    }
+}
+#endif
+
 static bool controls_shown(void)
 {
     return s_ctl && !s_card && call_phase() != MUSE_CALL_NONE && muse_call_controls_up(now_us(), s_controls_until_us);
@@ -739,6 +977,9 @@ static bool controls_shown(void)
 
 bool muse_call_controls_at(int x, int y)
 {
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    if (stackchan_hit(x, y)) return true;
+#endif
     return controls_shown() && muse_call_ctl_hit(&s_P, x - s_ctl_x, y - s_ctl_y) != MUSE_CALL_HIT_NONE;
 }
 
@@ -856,6 +1097,9 @@ static void ctl_sync(void)
         drawing = muse_video_drawing();
 #endif
         bool on = call_phase() != MUSE_CALL_NONE && !drawing;
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+        on = false;   /* the persistent call HUD owns End, including its direct-video hit zone */
+#endif
         if (lv_obj_has_flag(s_end_btn, LV_OBJ_FLAG_HIDDEN) == on) {
             lv_obj_set_flag(s_end_btn, LV_OBJ_FLAG_HIDDEN, !on);
             if (on) {
@@ -864,6 +1108,9 @@ static void ctl_sync(void)
         }
     }
     if (!s_ctl) {
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+        stackchan_controls_sync();
+#endif
         return;
     }
     bool shown = controls_shown();
@@ -877,6 +1124,9 @@ static void ctl_sync(void)
             lv_obj_move_foreground(s_ctl);
         }
     }
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    stackchan_controls_sync();   /* Mic/End stay above the transient volume panel */
+#endif
 }
 
 /* The controls' touch-down latency, once per show: the panel first drawn (into LVGL's layer, or into a video frame)
@@ -1448,11 +1698,41 @@ static void bench_overlay(uint8_t *dst, int stride, int x, int y, int w, int row
     }
 }
 
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+static void stackchan_video_icon(uint8_t *dst, int stride, int x, int y, int w, int rows,
+                                muse_icon_t icon, int control_x)
+{
+    const lv_image_dsc_t *img = muse_icon(icon, 28);
+    if (img && img->header.cf == LV_COLOR_FORMAT_A8)
+        muse_stackchan_call_icon_paint(dst, stride, x, y, w, rows, control_x, img->data,
+                                      img->header.w, img->header.h,
+                                      img->header.stride ? img->header.stride : img->header.w);
+}
+#endif
+
 static void video_overlay(uint8_t *dst, int stride, int x, int y, int w, int rows)
 {
     controls_overlay(dst, stride, x, y, w, rows);
     vstats_overlay(dst, stride, x, y, w, rows);
     bench_overlay(dst, stride, x, y, w, rows);   /* last: never under the controls or the stats */
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    int width = muse_board->width;
+    if (stackchan_controls_shown()) {
+        bool on = muse_call_mic_enabled();
+        muse_stackchan_call_hud_paint(dst, stride, x, y, w, rows, width, on, false);
+        stackchan_video_icon(dst, stride, x, y, w, rows, MUSE_ICON_MIC, MUSE_STACKCHAN_CALL_MIC_X);
+        stackchan_video_icon(dst, stride, x, y, w, rows, MUSE_ICON_CALL_END, muse_stackchan_call_end_x(width));
+        if (!on) muse_stackchan_call_hud_paint(dst, stride, x, y, w, rows, width, on, true);
+    } else if (stackchan_end_shown()) {
+        /* End alone: the piece from End's column on. */
+        int skip = muse_stackchan_call_end_x(width) - x;
+        skip = skip < 0 ? 0 : skip;
+        if (skip < w) {
+            muse_stackchan_call_hud_paint(dst + skip * 2, stride, x + skip, y, w - skip, rows, width, true, false);
+            stackchan_video_icon(dst, stride, x, y, w, rows, MUSE_ICON_CALL_END, muse_stackchan_call_end_x(width));
+        }
+    }
+#endif
 }
 
 static void rect_union(muse_board_win_t *r, int x0, int y0, int x1, int y1)
@@ -1478,6 +1758,17 @@ static int video_overlay_rects(muse_board_win_t *out, int max, uint32_t *gen)
 {
     int n = 0;
     uint32_t bits = 0, h = 0;
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    h = stackchan_hud_epoch();   /* every change of the HUD, so a picture drawn before it never counts as showing it */
+    int end_x = muse_stackchan_call_end_x(muse_board->width);
+    if (h && n < max) out[n++] = stackchan_controls_shown()
+        ? (muse_board_win_t){ MUSE_STACKCHAN_CALL_MIC_X, MUSE_STACKCHAN_CALL_MIC_Y, muse_board->width - 16,
+                              MUSE_STACKCHAN_CALL_MIC_SIZE }
+        : (muse_board_win_t){ end_x, MUSE_STACKCHAN_CALL_END_Y, MUSE_STACKCHAN_CALL_END_SIZE,
+                              MUSE_STACKCHAN_CALL_END_SIZE };
+    /* One union rectangle covers both persistent buttons: stays within the
+     * video engine's four overlay-rectangle budget with controls/stats/bench. */
+#endif
     if (controls_shown()) {
         muse_board_win_t r = { 0, 0, 0, 0 };
         /* The shapes lean_draw draws (a pixel of soft edge around), and its sprites. */
@@ -1538,7 +1829,54 @@ static struct {
     int x0, y0;       /* where it went down */
     int applied;      /* volume steps it has applied */
     int64_t t0_us;    /* when (the End call tap's hold, for its log) */
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    uint32_t generation;   /* an End/volume press never applies to a replacement call */
+    muse_stackchan_call_hit_t hud;
+    bool video;            /* read by the direct-video poll, not LVGL */
+    uint32_t arm_at;       /* the read its control armed at (muse_touch_contact_fresh) */
+    uint32_t arm_gen;      /* ...in direct video: the HUD overlay that was on the panel */
+    uint32_t panel;        /* who had the panel at its down (muse_stackchan_panel_epoch) */
+#endif
 } s_press;
+
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+/* Direct video's HUD arming (poll_video_touch): the overlay epoch on the panel and the read it armed at. */
+static struct { bool armed; uint32_t gen, at; } s_vhud;
+
+/* The press under way still counts: its control on show and armed as at its
+ * down, the same call generation, the panel never handed between LVGL and
+ * video since its down (LVGL keeps a press through the pause), and the whole
+ * contact (this read included) checked panel reads after that arming. Other
+ * touches on a call keep the owner-only rule. */
+static bool stackchan_press_valid(void)
+{
+    bool shown, armed;
+    if (!s_press.hud) {
+        shown = armed = stackchan_controls_shown();
+    } else {
+        unsigned i = s_press.hud == MUSE_STACKCHAN_CALL_HIT_MIC ? 0u : 1u;
+        shown = i ? stackchan_end_shown() : stackchan_controls_shown();
+        armed = s_press.video ? s_vhud.armed && s_vhud.gen == s_press.arm_gen
+                              : s_hud_arm[i].armed && s_hud_arm[i].at == s_press.arm_at;
+    }
+    return shown && armed && s_press.generation == muse_call_generation() &&
+           s_press.panel == muse_stackchan_panel_epoch() && muse_touch_contact_fresh(s_press.arm_at);
+}
+#endif
+
+/* Check the pressed call again under the protocol lock, not only before
+ * waiting for it: an End A press must never end a new call B. */
+static void end_pressed_call(const char *why, int x, int y)
+{
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    bool locked = mg_ble_call_control_lock();
+    if (stackchan_end_shown() && s_press.generation == muse_call_generation())
+        muse_call_end_touch(why, x, y, (uint32_t)((now_us() - s_press.t0_us) / 1000));
+    if (locked) mg_ble_call_control_unlock();
+#else
+    muse_call_end_touch(why, x, y, (uint32_t)((now_us() - s_press.t0_us) / 1000));
+#endif
+}
 
 void muse_call_card(bool up)
 {
@@ -1546,14 +1884,21 @@ void muse_call_card(bool up)
         return;
     }
     s_card = up;
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    s_card_seq = s_card_seq + 1;
+#endif
     if (up) {
         s_controls_until_us = 0;   /* they come back with the next tap */
         s_hint_until_us = 0;
         s_press.down = false;      /* a touch already down is the card's */
     }
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    ctl_sync();   /* persistent call buttons follow the card even on compact panels */
+#else
     if (s_ctl) {
         ctl_sync();
     }
+#endif
 }
 
 
@@ -1562,10 +1907,13 @@ static void ctl_sync(void);
 /* A tap's lift; was_up: the controls were up at its touch-down (the press acts on the control under it). */
 static void tap(int x, int y, bool was_up)
 {
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    if (!stackchan_controls_shown() || s_press.generation != muse_call_generation()) return;
+#endif
     if (s_end_btn && !lv_obj_has_flag(s_end_btn, LV_OBJ_FLAG_HIDDEN) && muse_call_end_button_hit(&s_eb, x, y)) {
         ESP_LOGI(TAG, "tap: End call (the compact button)");
         ESP_LOGI(XY_TAG, "tap at %d,%d", x, y);
-        muse_call_end_touch("End call button", x, y, (uint32_t)((now_us() - s_press.t0_us) / 1000));
+        end_pressed_call("End call button", x, y);
         return;
     }
     muse_call_hit_t hit = s_ctl ? muse_call_ctl_hit(&s_P, x - s_ctl_x, y - s_ctl_y) : MUSE_CALL_HIT_NONE;
@@ -1613,7 +1961,7 @@ static void tap(int x, int y, bool was_up)
              hit == MUSE_CALL_HIT_END ? "End call" : hit == MUSE_CALL_HIT_MINUS ? "volume -" : hit == MUSE_CALL_HIT_PLUS ? "volume +" : "a hold on the picture (controls stay, 3 s from it)");
     switch (hit) {
     case MUSE_CALL_HIT_END:
-        muse_call_end_touch("End call control", x, y, (uint32_t)((now_us() - s_press.t0_us) / 1000));
+        end_pressed_call("End call control", x, y);
         return;
     case MUSE_CALL_HIT_MINUS:
         volume_step(-1, "-");
@@ -1632,6 +1980,24 @@ static void tap(int x, int y, bool was_up)
  * can be put on the screen at once. */
 static void press_down(int x, int y, bool talk_surface, bool lvgl)
 {
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    s_press.hud = stackchan_hit(x, y);
+    s_press.video = !lvgl;
+    /* A native HUD control acts for the call it was drawn for (s_hud_arm_gen, LVGL's last sync): never for a newer
+     * call it hasn't been drawn for yet (stackchan_press_valid compares this with the call now). */
+    s_press.generation = s_press.hud && lvgl ? s_hud_arm_gen : muse_call_generation();
+    unsigned arm = s_press.hud == MUSE_STACKCHAN_CALL_HIT_MIC ? 0u : 1u;
+    if (s_press.hud && lvgl) {
+        stackchan_hud_arm_check(arm);   /* armed only if already on the panel before this contact */
+    }
+    s_press.arm_at = !s_press.hud ? atomic_load(&s_local_reads) : lvgl ? s_hud_arm[arm].at : s_vhud.at;
+    s_press.arm_gen = s_vhud.gen;
+    s_press.panel = muse_stackchan_panel_epoch();
+    if (!stackchan_press_valid()) {
+        s_press.down = false;
+        return;   /* a finger down before its control was on show, or not all of it checked panel reads */
+    }
+#endif
     s_press.down = call_phase() != MUSE_CALL_NONE;
     s_press.moved = false;
     s_press.x0 = x;
@@ -1641,6 +2007,9 @@ static void press_down(int x, int y, bool talk_surface, bool lvgl)
     if (!s_press.down) {
         return;
     }
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    if (s_press.hud) return;   /* persistent HUD press, not PTT or the transient volume panel */
+#endif
     bool was_up = controls_shown();
     long long until = s_controls_until_us;
     if (muse_call_touch_down(&s_touch_t, s_press.t0_us, &until, was_up, talk_surface) && s_ctl) {
@@ -1660,6 +2029,12 @@ static void press_down(int x, int y, bool talk_surface, bool lvgl)
 /* Steps the volume as the finger goes further up or down. */
 static void press_move(int x, int y)
 {
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    if (!stackchan_press_valid()) {
+        s_press.down = false;
+        return;
+    }
+#endif
     if (!s_press.down) {
         return;
     }
@@ -1667,6 +2042,9 @@ static void press_move(int x, int y)
     if (muse_swipe_past_slop(dx, dy)) {
         s_press.moved = true;   /* a swipe (muse_swipe.h): no tap at its lift, on a control or off one */
     }
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    if (s_press.hud) return;   /* moving on Mic/End never becomes a volume swipe */
+#endif
     if (s_touch_t.early && controls_shown()) {
         long long until = s_controls_until_us;
         muse_call_touch_held(&s_touch_t, now_us(), &until);   /* a drag or a hold keeps them, 3 s from now */
@@ -1687,6 +2065,20 @@ static void press_up(int x, int y)
         return;
     }
     press_move(x, y);
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    if (!s_press.down) return;
+    if (s_press.hud) {
+        /* press_move above checked this lift's read too. */
+        bool act = !s_press.moved && stackchan_hit(x, y) == s_press.hud;
+        s_press.down = false;
+        if (!act) return;
+        if (s_press.hud == MUSE_STACKCHAN_CALL_HIT_MIC)
+            (void)muse_call_mic_set_enabled(!muse_call_mic_enabled(), s_press.generation, true);
+        else
+            end_pressed_call("Stack-Chan call HUD", x, y);
+        return;
+    }
+#endif
     s_press.down = false;
     long long until = s_controls_until_us;
     bool early_up = s_touch_t.early && controls_shown();
@@ -1745,6 +2137,29 @@ static void poll_video_touch(void)
     static bool was_down;
     static bool lost;   /* a read ended a press without its tap: its finger starts none until a read shows no finger */
     static lv_point_t last;
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    if (!stackchan_end_shown()) {
+        was_down = false;
+        s_press.down = false;
+        s_vhud.armed = false;
+        return;   /* no controller reads, actions or activity from a locked/covered call */
+    }
+    /* The HUD counts touches only while the panel holds a whole picture drawn
+     * with this very HUD over it (one the show task keeps up after a stop
+     * included) and that picture covers all of the HUD's rectangle (outside
+     * it the overlay isn't drawn); armed from then, at this read count. */
+    uint32_t shown = 0, now_gen = 0;
+    muse_board_win_t hud = { 0 }, win = { 0 };
+    bool whole = video_overlay_rects(&hud, 1, &now_gen) == 1 && muse_video_call_shown_overlay(&shown, &win) &&
+                 win.x <= hud.x && win.y <= hud.y && win.x + win.w >= hud.x + hud.w && win.y + win.h >= hud.y + hud.h;
+    if (!whole || shown != now_gen) {
+        s_vhud.armed = false;
+    } else if (!s_vhud.armed || s_vhud.gen != now_gen) {
+        s_vhud.armed = true;
+        s_vhud.gen = now_gen;
+        s_vhud.at = muse_touch_reads();
+    }
+#endif
     bool over = !s_touch || call_phase() == MUSE_CALL_NONE;   /* read once: both tests see the same call */
     if (over || !muse_video_drawing()) {
         if (was_down) {
@@ -1975,6 +2390,33 @@ static void lean_build(lv_obj_t *scr)
     lv_obj_add_flag(s_ctl, LV_OBJ_FLAG_HIDDEN);
 }
 
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+static lv_obj_t *stackchan_call_button(lv_obj_t *scr, int x, muse_icon_t icon, uint32_t color, bool end)
+{
+    lv_obj_t *button = lv_obj_create(scr);
+    lv_obj_remove_style_all(button);
+    lv_obj_set_pos(button, x, 8);
+    lv_obj_set_size(button, 56, 56);
+    lv_obj_set_style_radius(button, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(button, lv_color_hex(color), 0);
+    lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
+    /* Pointer events own actions; this object prevents touches reaching the
+     * HOME face behind it. Direct-video input uses the same geometry. */
+    lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(button, stackchan_hud_drawn, LV_EVENT_DRAW_POST_END, end ? (void *)1 : NULL);
+    if (muse_icon(icon, 28)) {
+        muse_icon_create(button, icon, 28, 0xffffff);
+    } else {
+        lv_obj_t *label = lv_label_create(button);
+        lv_label_set_text(label, muse_lang_menu(end ? "End" : "Mic"));
+        lv_obj_center(label);
+    }
+    lv_obj_add_flag(button, LV_OBJ_FLAG_HIDDEN);
+    return button;
+}
+#endif
+
 void muse_call_build(lv_obj_t *face, int top, bool small)
 {
     s_pill = lv_obj_create(face);
@@ -2053,6 +2495,20 @@ void muse_call_build(lv_obj_t *face, int top, bool small)
     lv_obj_align(s_calling_step, LV_ALIGN_BOTTOM_MID, 0, -(muse_board->height / 14));   /* off the face */
     lv_obj_add_flag(s_calling_step, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_calling, LV_OBJ_FLAG_HIDDEN);
+
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+    s_call_mic = stackchan_call_button(scr, MUSE_STACKCHAN_CALL_MIC_X, MUSE_ICON_MIC, 0x1d7954, false);
+    s_call_mic_styled = -1;
+    s_call_end = stackchan_call_button(scr, muse_stackchan_call_end_x(muse_board->width), MUSE_ICON_CALL_END,
+                                       COLOR_END, true);
+    s_call_mic_slash = lv_label_create(s_call_mic);
+    lv_label_set_text(s_call_mic_slash, "/");
+    lv_obj_set_style_text_font(s_call_mic_slash, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(s_call_mic_slash, lv_color_hex(0xff3344), 0);
+    lv_obj_center(s_call_mic_slash);
+    lv_obj_remove_flag(s_call_mic_slash, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_call_mic_slash, LV_OBJ_FLAG_HIDDEN);
+#endif
 
     /* The touch screen's pointer: presses anywhere, whichever object they land on. */
     if (muse_board->touch) {

@@ -417,6 +417,30 @@ void muse_voice_cancel_shutdown(void) { atomic_store(&s_shutdown, false); }
 /* A push-to-talk turn the bench guard held that never rose (ptt.minrise): nothing went. */
 #define CAPTION_NOTHING_HEARD "Didn't catch that"
 
+/* The Stack-Chan's owner calls have their own Mic (muse_call_mic_enabled). */
+#define STACKCHAN_CALL_MIC (CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_LIVE_CALL)
+#if STACKCHAN_CALL_MIC
+/* In an owner call a press talks only over BLE with the call's Mic on, never
+ * as a Wi-Fi turn, a held turn or an offline clip instead: live, through the
+ * call's own capture; asked or connecting, as an ordinary push-to-talk turn
+ * the client takes as the call's joining speech (protocols/mgcommands.h, Live
+ * call). Asked at the press and again at its admission after the hold, so a
+ * call that starts or is muted meanwhile decides it; a mute after that ends
+ * the turn (mg_turn). */
+static bool owner_call_refuses(mg_route_t route)
+{
+    if (!muse_call_owner_active()) {
+        return false;
+    }
+    bool mic = muse_call_mic_enabled();
+    if (mic && route == MG_ROUTE_BLE) {
+        return false;
+    }
+    muse_state_set_hint(mic ? CAPTION_CONNECTING : "Call microphone is off");
+    return true;
+}
+#endif
+
 const char *muse_voice_call_label(void)
 {
     if (!muse_voice_ptt_call()) return NULL;
@@ -2448,6 +2472,12 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
      * speech): no listening face, no own turn, no turn face after it (the call screen has the display; nothing
      * is left latched once the hold and the call end). */
     bool in_call = call_on();
+    /* A press in a muted owner call never gets here (voice_task refuses it
+     * before its gesture and claim), and one whose call is muted during it
+     * ends in the loop below. A client's start_mic while a call is asked,
+     * connecting or live is ignored by the protocol (call_mic_ignored in
+     * mg_proto.c); a capture already running when the call goes live takes
+     * the call's consent then, or ends (call_capture_check). */
     /* A press's turn keeps the panel lit until it's done; a client's
      * start_mic is the phone's turn, but its capture wakes a dark panel:
      * the ring shows whenever the mic captures for the app. */
@@ -2494,6 +2524,7 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
     size_t held = 0;
     size_t stop_at = from_client ? SIZE_MAX : MAX_FRAMES;
     bool released = false;
+    bool muted = false;   /* the owner call's Mic went off during the hold */
     int misses = 0;   /* reads in a row with the mic not open yet */
     while (held + MUSE_AUDIO_CHUNK <= stop_at) {
         if (muse_audio_read(s_chunk, MUSE_AUDIO_CHUNK) != ESP_OK) {
@@ -2508,6 +2539,19 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
             }
             break;
         }
+#if STACKCHAN_CALL_MIC
+        if (!from_client && muse_call_owner_active() && !muse_call_mic_enabled()) {
+            /* The owner call's Mic went off during the hold: the turn ends
+             * here, as one the device ended, and nothing of it that hasn't
+             * gone goes (below). A live call's capture would end at its next
+             * chunk anyway (its consent lease); asked or connecting, the turn
+             * has no lease, and the transport ends it at its next pump or
+             * send (mg_ble.h, call_mic_on). */
+            ESP_LOGI(TAG, "the call's microphone went off: this turn ends");
+            muted = true;
+            break;
+        }
+#endif
         s_chunk_us = esp_timer_get_time();   /* muse_voice_capture_stalled */
         muse_state_set_level(muse_audio_level(s_chunk, MUSE_AUDIO_CHUNK));
         if (!from_client && !released && s_press_input_epoch != muse_input_call_epoch()) {
@@ -2541,8 +2585,15 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
     }
     muse_mic_ring_set(false);
     muse_state_set_level(0);
+    if (muted) {
+        /* Its consent went: what it queued and hasn't gone is dropped, never
+         * sent, and its utterance closed once, its ends owed, as a live
+         * call's capture is at a mute. The close and end below send nothing
+         * more. */
+        mg_voice_revoke();
+    }
     /* A turn the device ended with the key still down (the 15 s cap, the
-     * client stopping it, a mic error): button_up first, then [stop_mic]
+     * client stopping it, a mic error, the call's Mic going off): button_up first, then [stop_mic]
      * (mgcommands: button up -> gesture, stop capture, stop_mic; Android
      * waits 2 s for a stop_mic after a button_up). The release later sends
      * nothing more: the press's close sends the one up, whoever claimed it. */
@@ -2553,8 +2604,8 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
         gesture_up();
     }
     /* Push-to-talk passed the hold threshold before it got here: every
-     * turn that reached the client is kept. */
-    bool keep = true;
+     * turn that reached the client is kept, but one its call's Mic revoked. */
+    bool keep = !muted;
     mg_voice_end(keep);
     /* The bench guard (ptt.minrise): a held turn that never rose went nowhere. */
     bool unsent = ble && !from_client && mg_voice_turn_dropped();
@@ -2814,6 +2865,13 @@ static void voice_task(void *arg)
          * offline queue, or Muse over Wi-Fi. With none the mic never opens. */
         /* A wake word turn is a voice note to Muse over Wi-Fi, never a client's. */
         mg_route_t route = synthetic ? MG_ROUTE_WIFI : mg_voice_route(muse_hatch_ready());
+#if STACKCHAN_CALL_MIC
+        if (owner_call_refuses(route)) {   /* before any hold, gesture or claim */
+            pending_down = false;
+            muse_input_clear_call_pending(s_press_mark);
+            continue;
+        }
+#endif
         if (route == MG_ROUTE_NONE) {
             pending_down = false;
             muse_input_clear_call_pending(s_press_mark);
@@ -2896,6 +2954,18 @@ static void voice_task(void *arg)
             if (synthetic) muse_wakeword_turn_ended();
             continue;
         }
+#if STACKCHAN_CALL_MIC
+        if (owner_call_refuses(route)) {
+            /* An owner call started or was muted during the hold: the press
+             * is refused at its admission, and its held pre-roll goes. */
+            pending_down = false;
+            muse_mic_ring_set(false);
+            muse_input_clear_call_pending(s_press_mark);
+            pre_reset();
+            if (synthetic) muse_wakeword_turn_ended();
+            continue;
+        }
+#endif
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
         if (route != MG_ROUTE_WIFI && s_press_input_epoch != muse_input_call_epoch()) {
             /* Voided while held to the threshold (an edge of its gesture lost to a full input queue): it ends here as

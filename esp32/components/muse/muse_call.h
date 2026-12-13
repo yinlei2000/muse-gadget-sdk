@@ -80,12 +80,24 @@ bool muse_call_unproven(void);
 bool muse_call_owner_active(void);
 /* Asked, connecting or live. */
 bool muse_call_active(void);
+/* Local phase/context epoch: advances before each call-context transition. */
+uint32_t muse_call_generation(void);
+/* Stack-Chan call-only microphone consent.
+ * Enabled by default in a new owner call (asked/connecting/live); false outside
+ * owner calls. The getter is nonblocking for voice/outbox admission predicates.
+ * A real local touch may change it only in the expected call generation. A
+ * change atomically revokes old capture generations and nudges the voice task;
+ * it never clears voice-owned PCM or calls BLE cancellation on the UI task. */
+bool muse_call_mic_enabled(void);
+bool muse_call_mic_set_enabled(bool on, uint32_t expected_generation, bool real_touch);
 /* The call's controls panel is up and screen point x, y is on one of its hit
  * areas (End call, − or +): the home's hold region doesn't start a talk turn
  * there (a long press on End call never talks, then hangs up). LVGL task. */
 bool muse_call_controls_at(int x, int y);
 /* A card that asks for a press or a code is up or gone (LVGL's task, muse_ui.c): while it's up the call's
- * controls are hidden, over video too, and a touch is the card's, never the call's. */
+ * controls are hidden, over video too, and a touch is the card's, never the call's. The one exception, on the
+ * Stack-Chan's BLE profiles: while the call's video draws over the card, the card is hidden under it and can't be
+ * confirmed there (it arms again only from a frame that shows it), and Mic and End stay on the video. */
 void muse_call_card(bool up);
 /* A call ended less than ms ago (none on now). A client capture that
  * starts in that window belongs to the call (the app's codec switch back),

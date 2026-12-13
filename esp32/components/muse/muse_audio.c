@@ -39,6 +39,12 @@
 #endif
 #include "muse_motion.h"
 #include "muse_spk_dsp.h"   /* the speech chain, on a board with muse_board_t.speaker_speech_chain */
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_AUDIO
+#define STACKCHAN_TX 1
+#include "mg_ble.h"         /* mg_ble_speaker_played: what the BLE player's writes handed to the speaker */
+#else
+#define STACKCHAN_TX 0
+#endif
 
 static const char *TAG = "muse_audio";
 
@@ -61,6 +67,15 @@ static SemaphoreHandle_t s_lock;
 static int16_t s_in_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
 static int16_t s_in_mono[MUSE_AUDIO_CHUNK];
 static int16_t s_out_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
+#if STACKCHAN_TX
+/* The Stack-Chan's BLE builds: the BLE player, the voice task's sounds and
+ * the diagnostics may overlap at a claim handoff. They take turns at the
+ * speaker (s_tx_lock), one DMA buffer's piece at a time through
+ * s_tx_stereo, independently of microphone reads. */
+enum { TX_PIECE = MUSE_AUDIO_DMA_LIVE_FRAMES };   /* one DMA buffer: 10 ms at 16 kHz */
+static SemaphoreHandle_t s_tx_lock;
+static int16_t s_tx_stereo[TX_PIECE * CHANNELS];   /* only under s_tx_lock */
+#endif
 
 /* One-pole high-pass on the mixed mic signal. */
 static float s_hpf_a;
@@ -276,6 +291,10 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
 {
     s_lock = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_lock, ESP_ERR_NO_MEM, TAG, "audio lock");
+#if STACKCHAN_TX
+    s_tx_lock = xSemaphoreCreateMutex();
+    ESP_RETURN_ON_FALSE(s_tx_lock, ESP_ERR_NO_MEM, TAG, "audio TX lock");
+#endif
     esp_err_t err;
     if (muse_board->mic_init) {
         err = muse_board->mic_init();
@@ -339,21 +358,18 @@ static void open_locked(void)
     }
 }
 
-void muse_audio_power(bool on)
+/* muse_audio_power's work, with the lock held. */
+static void power_locked(bool on)
 {
-    LOCK();
     if (muse_board->mic_init) {
         if (on != s_open && muse_board->mic_power(on) == ESP_OK) s_open = on;
-        unlock();
         return;
     }
     if (!s_spk) {
-        unlock();
         return;
     }
     s_want_open = on;   /* resting: no read or write opens them again */
     if (on == s_open) {
-        unlock();
         return;
     }
     /* The shared I2S bus gets disabled twice (once per codec), which logs a
@@ -378,8 +394,26 @@ void muse_audio_power(bool on)
         codec_power(false);
     }
     esp_log_level_set("i2s_common", lvl);
+}
+
+void muse_audio_power(bool on)
+{
+    LOCK();
+    power_locked(on);
     unlock();
 }
+
+#if STACKCHAN_TX
+bool muse_audio_power_within(bool on, int timeout_ms)
+{
+    if (!lock_within(timeout_ms, __func__)) {
+        return false;
+    }
+    power_locked(on);
+    unlock();
+    return true;
+}
+#endif
 
 /*
  * Reads and writes: the codecs are open, or open now. While they should be
@@ -452,6 +486,60 @@ static void apply_pending_mic_gain(void)
     unlock();
 }
 
+#if STACKCHAN_TX
+/*
+ * One piece of mono into the speaker's DMA, with s_tx_lock held; *n says how
+ * many frames it tried (the most that stay in one DMA buffer, as for a
+ * clear: muse_audio_tx.h). Returns how many went in, as the I2S driver
+ * counts them (muse_audio_tx_submit): esp_codec_dev_write drops that count,
+ * and its success doesn't mean the samples were taken (a channel stopping or
+ * reconfiguring mid-write still reports it). Under the audio lock, so a close
+ * or reopen never lands mid-piece.
+ */
+static size_t tx_piece(const int16_t *mono, size_t frames, bool mute, size_t *n)
+{
+    *n = muse_audio_tx_note_begin(frames > TX_PIECE ? TX_PIECE : frames);
+    for (size_t i = 0; i < *n; i++) {
+        s_tx_stereo[2 * i] = mute ? 0 : mono[i];
+        s_tx_stereo[2 * i + 1] = mute ? 0 : mono[i];
+    }
+    size_t bytes = 0;
+    if (*n && lock_within(1000, __func__)) {
+        if (s_open) {
+            (void)muse_audio_tx_submit(s_tx_stereo, *n * CHANNELS * sizeof(int16_t), &bytes);
+        }
+        unlock();
+    }
+    size_t taken = bytes / (CHANNELS * sizeof(int16_t));
+    muse_audio_tx_note_write(mono, taken, mute);   /* in the DMA now: what a clear can hand back */
+    return taken;
+}
+#endif
+
+/* The diagnostics' speaker write: s_out_stereo, MUSE_AUDIO_CHUNK frames with
+ * the same sample on both channels. On the Stack-Chan's BLE builds it takes
+ * its turn with the other writers, through the same tracked path. */
+static void diag_write(void)
+{
+#if STACKCHAN_TX
+    for (size_t i = 0; i < MUSE_AUDIO_CHUNK; i++) {
+        s_out_stereo[i] = s_out_stereo[2 * i];   /* mono, in place */
+    }
+    if (!s_tx_lock || xSemaphoreTake(s_tx_lock, pdMS_TO_TICKS(1500)) != pdTRUE) {
+        return;
+    }
+    for (size_t done = 0, n = 0; done < MUSE_AUDIO_CHUNK; done += n) {
+        size_t taken = tx_piece(s_out_stereo + done, MUSE_AUDIO_CHUNK - done, false, &n);
+        if (!n || taken != n) {
+            break;
+        }
+    }
+    xSemaphoreGive(s_tx_lock);
+#else
+    esp_codec_dev_write(s_spk, s_out_stereo, sizeof(s_out_stereo));
+#endif
+}
+
 static float to_db(double mean_sq)
 {
     return 10.0f * log10f((float)(mean_sq / (32768.0 * 32768.0)) + 1e-10f);
@@ -501,11 +589,11 @@ void muse_audio_selftest(void)
     /* Playback: fill the DMA queue with silence, then time more silence. */
     memset(s_out_stereo, 0, sizeof(s_out_stereo));
     for (int n = 0; n < FLUSH; n += MUSE_AUDIO_CHUNK) {
-        esp_codec_dev_write(s_spk, s_out_stereo, sizeof(s_out_stereo));
+        diag_write();
     }
     t0 = esp_timer_get_time();
     for (int n = 0; n < MEASURE; n += MUSE_AUDIO_CHUNK) {
-        esp_codec_dev_write(s_spk, s_out_stereo, sizeof(s_out_stereo));
+        diag_write();
     }
     float play_hz = MEASURE * 1e6f / (float)(esp_timer_get_time() - t0);
 
@@ -571,7 +659,7 @@ void muse_audio_loopback_test(int volume)
                     phase += 2.0f * (float)M_PI * f / MUSE_AUDIO_RATE;
                     s_out_stereo[2 * i] = s_out_stereo[2 * i + 1] = v;
                 }
-                esp_codec_dev_write(s_spk, s_out_stereo, sizeof(s_out_stereo));
+                diag_write();
                 read_input(MUSE_AUDIO_CHUNK);
                 /* Skip the first SKIP*2 frames: DMA latency plus the previous tone's tail. */
                 if (n >= 2 * SKIP && got + MUSE_AUDIO_CHUNK <= MEAS) {
@@ -676,6 +764,28 @@ esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
     if (!ensure_open()) {
         return closed_wait(frames);
     }
+#if STACKCHAN_TX
+    if (!s_tx_lock || xSemaphoreTake(s_tx_lock, pdMS_TO_TICKS(1500)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t result = ESP_OK;
+    /* Speaker off still plays silence at the same pace, so captions timed to
+     * the audio scroll as if it were heard. ESP_OK only when every frame went
+     * in; each piece that did is reported as written (silence where muted), a
+     * failed write's earlier pieces and any part of its last one included. */
+    while (frames && result == ESP_OK) {
+        bool mute = mirror_only || !muse_settings_speaker_on() || muse_motion_quiet();
+        bool heard = !mute && muse_settings_volume() > 0;   /* decided with the piece, not re-read after it */
+        size_t n = 0;
+        size_t taken = tx_piece(mono, frames, mute, &n);
+        mg_ble_speaker_played(mono, heard ? taken : 0);
+        result = n && taken == n ? ESP_OK : ESP_FAIL;
+        mono += n;
+        frames -= n;
+    }
+    xSemaphoreGive(s_tx_lock);
+    return result;
+#else
     /* Speaker off still plays silence at the same pace, so captions timed to
      * the audio scroll as if it were heard. */
     while (frames) {
@@ -694,6 +804,7 @@ esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
         frames -= n;
     }
     return ESP_OK;
+#endif
 }
 
 float muse_audio_dbfs(const int16_t *mono, size_t frames)

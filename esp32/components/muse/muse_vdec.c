@@ -441,6 +441,16 @@ static bool au_has_idr(const uint8_t *buf, uint32_t len)
     return false;
 }
 
+bool muse_vdec_h264_idr(const uint8_t *buf, uint32_t len)
+{
+    /* As tinyh264 reads it: a buffer that doesn't start with a start code is one NAL unit, its header the first
+     * byte (a bottom band may come so). */
+    if (len && (len <= 3 || buf[0] || buf[1] || (buf[2] & 0xfe))) {
+        return (buf[0] & 0x1f) == 5;
+    }
+    return au_has_idr(buf, len);
+}
+
 /* Only parameter sets (SPS, PPS; access unit delimiters too), at least one:
  * an access unit that may rightly make no picture. Read before decoding (the
  * decoder edits its input in place). */

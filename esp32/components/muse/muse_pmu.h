@@ -68,7 +68,9 @@ bool muse_pmu_key_due(unsigned *tick, unsigned every);
  * ESP_OK) is the pairing prompt's showing read before the complete read
  * before it: where a press this read saw was last seen up. Any task, one
  * caller at a time (poll_buttons(), under the input task's poll lock);
- * poll_buttons() reports a press only through muse_pmu_key_order. */
+ * poll_buttons() reports a press only through muse_pmu_key_order, or, where
+ * a board queues the read's edges itself (the Stack-Chan's BLE profiles,
+ * whose presses carry no showing), in the order its rules give. */
 esp_err_t muse_pmu_poll_key_witnessed(unsigned *seen, uint32_t *up_seq);
 /* From poll_buttons() only, for a complete, fresh read's *seen and up_seq
  * (muse_pmu_poll_key_witnessed): muse_pmu_poll_key's order (a press held back

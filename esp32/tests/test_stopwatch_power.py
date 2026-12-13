@@ -408,7 +408,7 @@ static void speech_chain_init(void) {}
 ''' + "\n".join(function(audio, n) for n in (
             "lock", "unlock", "codec_power", "codecs_reachable", "apply_volume", "muse_audio_mic_gain", "apply_mic_gain", "open_codecs",
             "muse_audio_set_volume", "muse_audio_set_mic_gain", "muse_audio_mic_gain_override", "muse_audio_init", "open_locked",
-            "muse_audio_power")) + r'''
+            "power_locked", "muse_audio_power")) + r'''
 static void expect(const char *want) {
     if (strcmp(ev, want)) { printf("got:  %s\nwant: %s\n", ev, want); exit(1); }
     ev[0] = 0;

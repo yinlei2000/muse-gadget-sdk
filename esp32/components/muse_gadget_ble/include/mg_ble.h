@@ -361,7 +361,8 @@ typedef struct {
      * task, and must take no other lock. NULL (the default): never, and no
      * video-call start is in effect: the listed live_depth floor stays at its
      * baseline, and the deeper wait and credit order don't apply (credit
-     * keeping doesn't need the hook). No in-tree provider sets it yet.
+     * keeping doesn't need the hook). The M5Stack Stack-Chan's video builds set
+     * it (muse_video_call_visible).
      */
     bool (*call_video_visible)(void);
     /*

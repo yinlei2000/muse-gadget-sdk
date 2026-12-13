@@ -1,0 +1,36 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Stack-Chan, BLE-only audio and the gadget's own VM session via the phone.
+# Load last, after sdkconfig.muse-m5stack-stackchan-gadget:
+#   tools/muse/board.sh build stackchan-ble
+# Same hardware and model identity; no Wi-Fi, tunnel or Wi-Fi OTA is started.
+# BLE SMP updates and the stock token proof / physical setup gates remain on.
+CONFIG_MUSE_GADGET_BLE_STANDALONE=y
+# Inherited incoming-video path uses BLE only, with decoder code out of IRAM.
+CONFIG_MUSE_VIDEO=y
+CONFIG_MUSE_GADGET_BLE_VIDEO=y
+CONFIG_MUSE_VIDEO_WIFI=n
+CONFIG_MUSE_VIDEO_DECODER_IRAM=n
+# Pairing runs on the NimBLE host task: the same stack as the gadget overlay.
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=8192
+# Explicit here as well as in the gadget overlay: every standalone profile
+# declares its crash-loop recovery guard.
+CONFIG_MUSE_BOOTGUARD=y
+CONFIG_HOMEHUB_OTA_ENABLED=n
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+CONFIG_ESP_WIFI_EXTRA_IRAM_OPT=n
+CONFIG_LWIP_IRAM_OPTIMIZATION=n
+CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION=n

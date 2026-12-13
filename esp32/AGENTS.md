@@ -101,6 +101,8 @@ before adding a feature to one.
 | M5Stack CoreS3 | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-cores3` | `tools/muse/board.sh build cores3` |
 | M5Stack CoreS3 Lite | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-cores3lite` | `tools/muse/board.sh build cores3lite` |
 | M5Stack Stack-Chan | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-stackchan` | `tools/muse/board.sh build stackchan` |
+| Stack-Chan, Wi-Fi + BLE audio | `esp32s3` | the Stack-Chan's, then `devices/sdkconfig.muse-m5stack-stackchan-gadget` | `tools/muse/board.sh build stackchan-gadget` |
+| Stack-Chan, BLE-only audio and device session | `esp32s3` | the gadget's, then `devices/sdkconfig.muse-m5stack-stackchan-ble` | `tools/muse/board.sh build stackchan-ble` |
 | Freenove FNK0104B | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-fnk0104b` | `tools/muse/board.sh build fnk0104b` |
 | VN ESP32-S3 1.83-inch NV3023 | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-vn-s3-183` | `tools/muse/board.sh build vn183` |
 | Guition JC3248W535 | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-guition-jc3248w535` | `tools/muse/board.sh build jc3248w535` |
@@ -618,6 +620,9 @@ device advertises as `MuseGadget-XXXXXX` (`MuseGadget-Disp-XXXXXX` on the
 ideaspark, CYD, SenseCAP Indicator, Waveshare S3 LCD 3.5 status-screen, Waveshare S3 ePaper 1.54 and 1.54G, reTerminal E1001, E1002 and E1003, and both reTerminal Sticky overlays, `MuseGadget-ha-voice-XXXXXX` on the
 Voice PE, `MuseGadget-respeaker-XXXXXX` on the reSpeaker Lite,
 `MuseGadget-xvf3800-XXXXXX` on the reSpeaker XVF3800,
+`MuseGadget-StackChan-XXXXXX` on the M5Stack Stack-Chan's BLE profiles,
+`stackchan-gadget` and `stackchan-ble` (its Wi-Fi `stackchan` profile keeps
+`MuseGadget-XXXXXX`),
 `MuseGadget-Oled-XXXXXX` on the ESP32-C3 OLED, which shows the status as words). Its
 node id, the name Muse knows it by, ends in the same six hex digits in
 lowercase: setup offers `gadget-XXXXXX` and stores it with the device tokens.
@@ -1475,12 +1480,13 @@ its constants.
   with no timing: a press counts from where its key was last seen up,
   `muse_link_prompt_seq()`; as the prompt arms its keys and touch are read
   in that same step, so one up then counts as seen up and its first press
-  confirms however late the input task polls next; the Stack-Chan's PWR, a
-  latched PMU key behind a freshness gate, counts no press read more than
-  250 ms after the read before it and drains its latch first, so after a
-  stalled input task a press read on the first late read or during the
-  drain counts for nothing, and a fresh press made after the drain succeeds
-  can confirm the prompt while it's still shown). A press of a second talk
+  confirms however late the input task polls next; on the Stack-Chan's stock
+  Wi-Fi profile PWR, a latched PMU key behind a freshness gate, counts no
+  press read more than 250 ms after the read before it and drains its latch
+  first, so after a stalled input task a press read on the first late read or
+  during the drain counts for nothing, and a fresh press made after the drain
+  succeeds can confirm the prompt while it's still shown; on its BLE profiles
+  PWR confirms neither prompt, the on-screen Confirm does). A press of a second talk
   control while another holds talk (the Cardputer ADV's GO and Space, the S3
   2.16's KEY3 and PWR, a key and the screen's microphone) hands talk to it:
   the held press is let go (its talk turn ends) and the new press counts from
@@ -1502,9 +1508,10 @@ its constants.
   (and on the FNK0104B, OpenGND S1, StopWatch, S3 1.43C, EchoEar-2ST,
   S3 LCD-3.5, S3 LCD-7, reTerminal Sticky, every board whose touch
   esp_lvgl_adapter reads and every board whose BSP adds its touch through
-  esp_lvgl_port (Core2, CoreS3, Stack-chan, C6 2.06, ESP32-S3-BOX-3), no
-  release either: three
-  failed reads in a row end a held press as lost, or the first where the
+  esp_lvgl_port (Core2, CoreS3, the Stack-Chan's stock profile, C6 2.06,
+  ESP32-S3-BOX-3), no release either: three
+  failed reads in a row end a held press as lost (on the Stack-Chan's
+  BLE-audio profiles, whose panel bridge checks each read, the first), or the first where the
   adapter or the port reads only after the panel's interrupt, and the state
   the adapter repeats until the panel's next interrupt is no lift either; a
   read with no new report (the GT911's and TT21100's empty reads, the
@@ -3456,7 +3463,8 @@ For app authoring and the guide to send Muse, see
   `CONFIG_MUSE_GADGET_BLE_AUDIO`: the `-gadget` overlays, the C6's BLE-only
   one, `sdkconfig.muse-video-ble`) share three settings other boards don't
   take: both watchdogs on, a first-boot speaker volume of 50
-  (`CONFIG_MUSE_DEFAULT_VOLUME`; Kconfig's 70 elsewhere) and an ATT MTU of
+  (`CONFIG_MUSE_DEFAULT_VOLUME`; Kconfig's 70 elsewhere; the Stack-Chan's
+  gadget overlay keeps its board's 90) and an ATT MTU of
   exactly 247 (one link-layer packet per full write; `sdkconfig.muse`'s 256
   elsewhere). Other boards keep `sdkconfig.defaults`' watchdogs off (PSRAM
   cache stalls tripped them). In those profiles: the interrupt watchdog at
@@ -4009,6 +4017,57 @@ Where the ESP32 firmware adds to or departs from the common gadget behavior:
   line). Boards with no battery reading or no USB sense (StickC Plus2, AI
   Passport, S3-Touch-LCD-1.28, and those without `read_power`) hide the
   setting and time out normally.
+- **Stack-Chan's power key** (`devices/m5stack-stackchan.md`, every
+  profile): a press counts only from a complete read of the AXP2101's key
+  latch (read, then cleared, both without an I2C error), and goes out only
+  if, with that read, its clear and the hold-off update all done, no more
+  than 0.25 s has passed since the last complete read began. After a read or
+  clear that failed, a read later than that (the input task held up), the
+  first read after boot, a power-off that didn't happen (a low-battery one
+  called off, or a Power off that failed), or a restart's goodbye, the latch
+  is drained first: read
+  and cleared, then read again to check it's empty, and no press counts until
+  that succeeds, however long it takes. A release a read saw still ends a
+  press, once, even when the clear after it failed; a failed read reports
+  nothing. The AXP2101's 10 s hold-to-off follows the key (off while PWR is
+  held, whatever the press does (a talk can outlast it), on again at its
+  release or after a click from a held press); an update of it that fails is
+  tried again at each read until it's taken, and makes up no press or
+  release. On the BLE profiles the SAFE watcher reads the same latch, under
+  the key lock, and queues what it reads for the input task while that task
+  has read within 0.25 s; a release it reads while the input task is late
+  still ends the press, once, and a press it couldn't queue never counts.
+- **Stack-Chan's low-battery captions:** a low-battery power-off called off
+  by a recheck, or by the cut's own check (USB, a gauge that's off or at 6 %
+  or more), takes its caption away; when the cut fails (a read or the
+  power-off command fails, or the motion task didn't acknowledge its stop),
+  "Couldn't power off" takes the place of its "Goodbye!". Either only while no
+  other caption has been set since, even the same text: one that has stays.
+- **Stack-Chan's call video on the panel** (BLE profiles,
+  `components/muse/muse_stackchan_video.c`): one LCD window and two
+  FIFO-owned 5 KB DMA pieces, overlapping conversion with SPI. Every buffer
+  is retained until its ordered completion, and the full frame drains before
+  `shown` publication. LVGL pauses are acknowledged, and ambiguous DMA
+  failures retain resources for safe restart. A picture is claimed as shown
+  only for the stream that is on, while the view is open and not held (this
+  guard is the Stack-Chan's for now; other boards are unchanged). The bridge
+  counts each handoff of the panel between LVGL and video
+  (`muse_stackchan_panel_epoch`), and a call-control press whose count moved
+  acts on nothing: LVGL keeps its pointer's press through the pause.
+- **Stack-Chan's reply credit beside call video:** the board opts in to the
+  video-call start (`call_audio_start_ms` = 60; the rule is under musegadgets
+  BLE audio, above). With its 30 ms output path every live-paced stream lists
+  a 100 ms floor; a build without call video, which has no
+  `call_video_visible` hook, keeps the 70 ms baseline. Its
+  `call_video_visible` holds while a whole picture of the call's own stream
+  is on the panel and nothing has taken it away since (a stall, a stop, a
+  close, a new stream), and the call isn't held: then the
+  reply's first prebuffer waits for the 60 ms until a flush, and while the
+  reply prebuffers or plays with less than 60 ms, with no turn, talk press's
+  touch-down or device sound holding it, its credit update is tried before
+  video's only once the stack has taken an update of the current video
+  stream and the last one it took is under 40 ms old.
+  That's the order of attempts only, not a delivery or scheduling guarantee.
 
 ## Tests
 

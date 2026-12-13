@@ -470,7 +470,7 @@ int main(void) {
 """
 
     def test_a_confirm_is_bound_to_the_prompt_generation_its_finger_was_seen_up_under(self) -> None:
-        # The touch Confirm's request binding (a board that confirms on its screen):
+        # The touch Confirm's request binding (a board that confirms on its screen, the Stack-Chan's BLE profiles):
         # update A -> B across a reconnect, A's stale showing, A -> timeout -> C, and a setup prompt's showing before.
         with tempfile.TemporaryDirectory() as d:
             for name, text in self.FAKES.items():

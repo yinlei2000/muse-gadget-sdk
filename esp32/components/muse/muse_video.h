@@ -71,8 +71,15 @@ void muse_video_open(void);
 void muse_video_close(void);
 /* Each stream's number (bumped at every begin). */
 uint32_t muse_video_gen(void);
-/* muse_video_close, only while stream gen is still the one on (an ended call's video, never a newer one). */
-void muse_video_close_gen(uint32_t gen);
+/* The call lifetime now, where muse_video.c guards publication: each call's start and end begins a new one (0
+ * elsewhere). */
+uint32_t muse_video_call_life(void);
+/* muse_video_close, only while stream gen is still the one on (an ended call's video, never a newer one). Where
+ * muse_video.c guards publication, also only while the call lifetime is still life (muse_video_call_life() as the
+ * call ended: a call started before the check keeps the stream that outlived the old one, and one that starts while
+ * the close is already under way finds that stream closing), and its check and close are one reservation against
+ * streams: no stream begins until it's done (a start meanwhile is answered busy). */
+void muse_video_close_gen(uint32_t gen, uint32_t life);
 /* The passcode lock: while held,
  * a UI stream or phone camera view is kept off the screen like a drawn file
  * (its pictures dropped, the screen never woken for them, the view hidden)
@@ -117,11 +124,54 @@ int64_t muse_video_call_stalled_since(void);
 bool muse_video_tick(void);
 /* A client of some transport is connected (the menu's Ready / No phone). */
 bool muse_video_has_client(void);
-/* LVGL is paused: frames go straight to the panel and LVGL reads no touch. */
+/* LVGL is paused: frames go straight to the panel and LVGL reads no touch.
+ * Where muse_video.c guards publication (the Stack-Chan), only once the
+ * board has acknowledged the pause (muse_lvgl_hold_stopped), so input moves
+ * from LVGL to the video's polls there and not at the request. */
 bool muse_video_drawing(void);
+/* The video covers what LVGL draws, a setup prompt or the update card
+ * included, so a press doesn't confirm them there: whenever the view is
+ * open, or, where muse_video.c guards publication (the Stack-Chan), only
+ * while muse_video_drawing() (the view stepped aside leaves LVGL's frames on
+ * the panel). LVGL's task. */
+bool muse_video_covers_ui(void);
+/* A live call's moving video is on the panel now: a picture of the stream
+ * that's on was drawn whole, and nothing has taken it away since (a lock or
+ * keypad, a stall, a stop, a close, a new stream, the call's start or end).
+ * False before the first picture. Reads two atomics: any task, never
+ * blocks. Only where muse_video.c guards publication (the Stack-Chan, for
+ * now); false elsewhere. For mg_ble_platform_t.call_video_visible. */
+bool muse_video_call_visible(void);
+/* The call's controls on the picture the panel holds now: true, with *gen
+ * the overlay's state (muse_video_set_overlay_rects) read before that
+ * picture's draw and unchanged after it, and *win (either may be NULL) where
+ * the picture is on the panel, while it is the call's last whole picture
+ * drawn and nothing has taken it away since (a lock or keypad, the view
+ * giving the screen back, a close, a failed draw, a picture drawn over it,
+ * the call's start or end). A stop or a new stream of the call leaves it:
+ * the show task keeps that picture up meanwhile, so this stays true where
+ * muse_video_call_visible() goes false. False otherwise, a picture drawn
+ * while the overlay changed included (until the next whole picture). Within
+ * one epoch it can trail by a picture, never lead: a gen that only grows
+ * reads older, not newer. Atomics only: any task, never blocks. Only where
+ * muse_video.c guards publication. */
+bool muse_video_call_shown_overlay(uint32_t *gen, muse_board_win_t *win);
+/* Boards, from inside draw_frame or draw_windows (the show task's): this
+ * draw did not reach the panel whole. The picture stops counting as shown at
+ * once, and once the draw returns the show task closes the stream it drew
+ * for, never one that began meanwhile. Where muse_video.c doesn't guard
+ * publication it closes the view at once (muse_video_close). */
+void muse_video_draw_failed(void);
+/* Boards, from inside draw_frame once they hold the panel and before its first pixel goes (the show task's): the
+ * picture this draw is for is still of the call and the stream on now. False: a call started or ended, or another
+ * stream replaced it, since the show task chose it; the board draws nothing and reports no failure (the next
+ * picture is the current one's). True where muse_video.c doesn't guard publication. */
+bool muse_video_draw_current(void);
 /* The live video picture on the panel now, by its frame number extended to 32
  * bits as subtitles count it (the A/V anchor); false while no picture of
- * the running stream has been drawn. Any task. */
+ * the running stream has been drawn (where muse_video.c guards publication,
+ * none of the call, or no call, on now either: a call's start or end drops
+ * it). Any task. */
 bool muse_video_shown32(uint32_t *frame);
 /*
  * Something drawn over the video (a live call's controls): called on the

@@ -889,6 +889,9 @@ static void boot_task(void *arg) {
         if (muse_input_safe_console_start() != ESP_OK) {
             ESP_LOGE(TAG, "SAFE mode: no USB console");
         }
+        // The way out is watched on any board with safe_key, read through what
+        // safe_init set up: safe_key_init's result (muse_glue_start) guards only
+        // the normal boot's entry watcher.
         if (b && b->safe_key) {
             muse_bootguard_safe_watch(b->safe_key, NULL);
         } else {
@@ -970,8 +973,24 @@ void muse_glue_start(void) {
     // pressed in the first 3 s and held 10 s. Watched from here, the boot's
     // start, so the window is still open; the key is read raw as in SAFE.
     const muse_board_t *board = muse_board_get();
+    if (muse_bootguard_mode() == MUSE_BOOT_SAFE && board && board->safe_early) {
+        // Storage recovery can wait indefinitely. Board-owned safety work
+        // must not wait with it; credential/radio gates remain unchanged.
+        if (board->safe_early() != ESP_OK) {
+            ESP_LOGE(TAG, "SAFE early safety action unverified");
+        }
+    }
     if (board && board->safe_key) {
-        muse_bootguard_entry_watch(board->safe_key);
+        // A PMU key needs its minimum setup before a watcher can observe a
+        // release or press. Never arm the entry watcher on an unavailable key
+        // (SAFE's own way out, in boot_task, reads the key through safe_init),
+        // and never defer that setup to the UI task's storage wait.
+        esp_err_t err = board->safe_key_init ? board->safe_key_init() : ESP_OK;
+        if (err == ESP_OK) {
+            muse_bootguard_entry_watch(board->safe_key);
+        } else {
+            ESP_LOGE(TAG, "SAFE entry key unavailable: %s", esp_err_to_name(err));
+        }
     }
     // An update's ask wakes the screen; a passcode lock asks for the passcode before the confirm press
     // (muse_local_press.h).

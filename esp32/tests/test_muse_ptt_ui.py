@@ -56,8 +56,9 @@ class StopWatchPTT(unittest.TestCase):
         # ble=1 builds: with Muse Gadgets BLE audio, where a press may go to the
         # phone instead.
         # Board 5: a touch board with the phone video view (CONFIG_MUSE_VIDEO), its input only.
+        # Board 6: the Stack-Chan with Live calls (its owner calls' own Mic), over BLE.
         for board, realtime, ble in ((1, 1, 0), (0, 1, 0), (1, 0, 0), (0, 0, 0), (2, 0, 0), (3, 0, 0),
-                                     (4, 0, 0), (5, 0, 0), (1, 1, 1), (1, 0, 1)):
+                                     (4, 0, 0), (5, 0, 0), (1, 1, 1), (1, 0, 1), (6, 0, 1)):
             stage = Path(cls.tmp.name) / f'{board}-{realtime}-{ble}'
             stage.mkdir()
             # Byte-identical production units/headers. No function extraction or
@@ -90,6 +91,8 @@ class StopWatchPTT(unittest.TestCase):
                 '#define CONFIG_MUSE_RESEND_NOTES_KB 1024\n'
                 '#define CONFIG_MUSE_DEFAULT_VOLUME 20\n'
                 f'#define CONFIG_MUSE_GADGET_BLE_AUDIO {ble}\n'
+                f'#define CONFIG_MUSE_BOARD_M5STACK_STACKCHAN {int(board == 6)}\n'
+                f'#define CONFIG_MUSE_GADGET_BLE_LIVE_CALL {int(board == 6)}\n'
                 + ('#define CONFIG_MUSE_VIDEO 1\n' if board == 5 else ''))
             ui = (MUSE / 'muse_ui.c').read_text()
 
@@ -122,8 +125,8 @@ class StopWatchPTT(unittest.TestCase):
                     command.append(str(MUSE / 'muse_mic_ring.c'))   # the real ring state (input: the bench's >ring=)
                 if kind == 'input':
                     command.append(str(MUSE / 'muse_charged.c'))   # what counts as charged
-                if board == 5:
-                    command += ['-I', str(ROOT / 'components/muse_vstream/include')]   # muse_video.h's
+                if board in (5, 6):
+                    command += ['-I', str(ROOT / 'components/muse_vstream/include')]   # muse_video.h's, muse_subs.h's
                 if kind == 'voice':
                     command.append(str(MUSE / 'muse_turn_dot.c'))   # the turn dot follows the face's mode
                 if kind == 'voice' and (board, realtime) in WAKEWORD_BUILDS:
@@ -637,6 +640,19 @@ class StopWatchPTT(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 self.run_case('voice', scenario, ble=1)
                 self.run_case('voice', scenario, realtime=0, ble=1)
+
+    def test_owner_call_mic_decides_a_press_at_press_and_admission(self):
+        # The Stack-Chan with Live calls: in an owner call a
+        # press talks only over BLE with the call's Mic on.
+        # Muted before the press (80), or a muted call (81) or a live call that
+        # the Wi-Fi route can't carry (82) starting during the hold: no gesture,
+        # no claim of the call's reply, no note or capture. Mic on over BLE (83):
+        # the call's talk as before; while the call connects (91), an ordinary
+        # push-to-talk turn, the call's joining speech, which a mute during the
+        # hold ends at once (90).
+        for scenario in (80, 81, 82, 83, 91, 90):
+            with self.subTest(scenario=scenario):
+                self.run_case('voice', scenario, board=6, realtime=0, ble=1)
 
     def test_release_post_roll_to_the_phone(self):
         # A release keeps capturing ~200 ms, then

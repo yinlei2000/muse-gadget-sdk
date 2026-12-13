@@ -36,6 +36,9 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db);
 /* Off closes the codecs: ADC, DAC, speaker amp and I2S stop. On reopens them
  * with the saved volume and mic gain. Reads and writes need it on. */
 void muse_audio_power(bool on);
+/* The Stack-Chan's BLE builds: the same, waiting at most timeout_ms for the
+ * audio lock (a power-off's close); false, with nothing done, if it stays held. */
+bool muse_audio_power_within(bool on, int timeout_ms);
 /* Which muse_audio function holds its lock now, or NULL: a stuck-task report. */
 const char *muse_audio_lock_holder(void);
 
@@ -86,6 +89,14 @@ void muse_audio_write_end(void);
  */
 struct i2s_channel_obj_t;
 esp_err_t muse_audio_attach_tx(struct i2s_channel_obj_t *tx);
+/* Failed board initialization only: after its attached TX channel has been
+ * stopped and deleted, release the clear's tracking ring. Safe to repeat. */
+void muse_audio_detach_tx(void);
+/* The Stack-Chan's BLE builds: one piece of 16-bit stereo straight into the
+ * attached TX channel (i2s_channel_write), *written the bytes the driver
+ * actually took. The caller keeps the codecs open across it. Without an
+ * attached channel: nothing taken, ESP_ERR_INVALID_STATE. */
+esp_err_t muse_audio_tx_submit(const void *stereo, size_t bytes, size_t *written);
 /* muse_audio_write's, around each piece it writes: how many of `frames` to write so the piece stays in one
  * DMA buffer (all of them when nothing is attached), then that they are in the DMA (silence if mute). */
 size_t muse_audio_tx_note_begin(size_t frames);

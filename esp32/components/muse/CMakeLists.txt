@@ -369,7 +369,15 @@ if(CONFIG_MUSE_ENABLED)
     endif()
     # Shared core, independent of board selection. Keep it after the BSP so
     # Watcher's independently retained recovery markers keep their link order.
-    list(APPEND srcs "muse_lvgl_hold.c")   # who stops LVGL (the screen off, video)
+    if(CONFIG_MUSE_BOARD_M5STACK_STACKCHAN AND CONFIG_MUSE_GADGET_BLE_AUDIO)
+        # CoreS3 uses esp_lvgl_port, not esp_lv_adapter. This bridge owns
+        # guarded flushes, acknowledged video pauses and their DMA completion,
+        # and the checked touch reads the BLE-audio profiles' controls and
+        # Confirm take, with or without video (MUSE_STACKCHAN_BRIDGE).
+        list(APPEND srcs "muse_stackchan_video.c")
+    else()
+        list(APPEND srcs "muse_lvgl_hold.c")   # existing adapter boards unchanged
+    endif()
     if(CONFIG_MUSE_POWER_TEST)
         list(APPEND srcs "muse_power_test.c")
         if(CONFIG_MUSE_BOARD_RETERMINAL_STICKY)
@@ -426,6 +434,12 @@ idf_component_register(
     REQUIRES esp_driver_gpio esp_driver_i2c
     PRIV_REQUIRES ${muse_priv_requires}
 )
+
+if(CONFIG_MUSE_BOARD_M5STACK_STACKCHAN AND CONFIG_MUSE_GADGET_BLE_AUDIO)
+    # The CoreS3 BSP resolves touch; the panel bridge consumes its public API.
+    # Add visibility after Kconfig, only when this component already exists.
+    idf_component_optional_requires(PRIVATE espressif__esp_lcd_touch)
+endif()
 
 if(CONFIG_MUSE_BOARD_WXM_WG1200)
     target_link_options(${COMPONENT_LIB} INTERFACE

@@ -51,6 +51,7 @@
 #include "muse_board.h"
 #include "muse_home.h"
 #include "muse_input.h"
+#include "muse_passcode.h"
 #include "muse_settings.h"
 #include "muse_spk_dsp.h"
 #include "muse_state.h"
@@ -265,6 +266,14 @@ static bool power_off_ready(void) {
 // PSRAM buffers: a board without PSRAM can't show them, so it doesn't offer
 // them (features list only what works; unlisted commands are answered
 // unsupported).
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+static uint32_t call_capture_lease(void) {
+    if (!muse_call_owner_active() || !muse_call_mic_enabled() || muse_call_phase(NULL) != MUSE_CALL_LIVE ||
+        muse_passcode_locked() || muse_state_asleep() || muse_state_mode(NULL) == MUSE_MODE_OFF) return 0;
+    return muse_call_generation() + 1u;   // nonzero local consent/context, never transmitted
+}
+#endif
+
 static bool board_draws_calls(void) {
     return heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0;
 }
@@ -513,6 +522,7 @@ static const mg_video_caps_t *ble_video_caps(void) {
         .no_h264 = c->no_h264,
         .ui_w = c->ui_w, .ui_h = c->ui_h, .ui_fps = c->ui_fps, .ui_max_frame = c->ui_max_frame,
         .ui_tiles = c->ui_tiles, .ui_still = c->ui_still,
+        .max_fps_enforced = c->max_fps_enforced,
     };
     return &caps;
 }
@@ -826,6 +836,19 @@ void mg_glue_start(void) {
 #if CONFIG_MUSE_ENABLED && CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     if (board_draws_calls()) {
         platform.live_call = muse_call_client_state;   // the face shows the call
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+        platform.call_capture_lease = call_capture_lease;
+        // The owner call's own Mic (false outside an owner call): once it's off, a talk hold that call hasn't taken
+        // under its consent (asked or connecting), or what of one is still queued, ends (mg_ble.h).
+        platform.call_mic_on = muse_call_mic_enabled;
+        // The video-call start (mg_ble.h): its deeper start and 100 ms floor (with 30 ms of DMA) apply only where
+        // call_video_visible is set, below; the no-video build keeps the 70 ms baseline floor.
+        platform.call_audio_start_ms = 60;
+#if CONFIG_MUSE_GADGET_BLE_VIDEO
+        // A whole picture of the call's stream on the panel, not held, stalled or stopped (not muse_video_drawing).
+        platform.call_video_visible = muse_video_call_visible;
+#endif
+#endif
         platform.subtitle_caps = muse_subs_caps;       // its subtitles, drawn over the video or face
         platform.subtitle = muse_subs_event;
         platform.subtitle_ready = muse_subs_ready;     // unlisted if the band's buffers didn't allocate

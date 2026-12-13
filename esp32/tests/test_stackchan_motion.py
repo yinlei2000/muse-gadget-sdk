@@ -99,9 +99,11 @@ static int64_t esp_timer_get_time(void) {
     return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
+#define CONFIG_MUSE_GADGET_BLE_LIVE_CALL 1
 /* What the board sees. */
 static muse_mode_t g_mode = MUSE_MODE_IDLE;
-static bool g_asleep, g_usb = true;
+static bool g_asleep, g_usb = true, g_owner_call;
+static bool muse_call_owner_active(void) { return g_owner_call; }
 static int g_pct = 80;   /* the latest reading's percentage; -1: none (the gauge off, or its control unread) */
 static muse_mode_t muse_state_mode(float *secs) { if (secs) *secs = 0; return g_mode; }
 static float muse_state_level(void) { return 0.5f; }
@@ -231,6 +233,44 @@ static esp_err_t muse_pmu_power_off_if_battery_below(int pct) {
     g_writes_at_pmu_off = g_nwrites;
     return ESP_ERR_INVALID_STATE;
 }
+/* The backlight: the last level the BSP took (a bridge build's failed power-off restores it). */
+static int g_bright_level = -1;
+static esp_err_t bsp_display_brightness_set(int pct) { g_bright_level = pct; return ESP_OK; }
+/* The power key's reads (poll_buttons): nothing latched. */
+#define PMU_KEY_EVERY 2
+#define MUSE_PMU_KEY_PRESS 1u
+#define MUSE_PMU_KEY_RELEASE 2u
+#define MUSE_PMU_KEY_CLICK 4u
+#define MUSE_BTN_TALK_PRESS 1u
+#define MUSE_BTN_TALK_RELEASE 2u
+static int g_key_reads;
+static esp_err_t muse_pmu_poll_key_witnessed(unsigned *seen, uint32_t *up_seq) {
+    ++g_key_reads; *seen = 0; if (up_seq) *up_seq = 0; return ESP_OK;
+}
+static bool muse_pmu_key_due(unsigned *tick, unsigned every) { return (*tick)++ % every == 0; }
+static unsigned muse_pmu_key_order(unsigned seen, uint32_t up_seq) { (void)up_seq; return seen; }
+static void muse_pmu_key_order_drop(unsigned seen) { (void)seen; }
+static esp_err_t muse_pmu_set_key_shutdown(bool on) { (void)on; return ESP_OK; }
+static const char *esp_err_to_name(esp_err_t err) { (void)err; return "error"; }
+#if MUSE_STACKCHAN_BRIDGE
+/* A video (or bridge) build's power-off: LVGL's render hold (g_hold_stops: acknowledged), the codecs through muse_audio
+ * (open until closed), and the brightness setting. */
+typedef enum { MUSE_LVGL_HOLD_SCREEN = 1 } muse_lvgl_holder_t;
+static bool g_hold, g_hold_stops = true, g_audio_on = true;
+static int g_audio_calls;
+static bool muse_lvgl_hold(muse_lvgl_holder_t who, bool hold) { assert(who == MUSE_LVGL_HOLD_SCREEN); g_hold = hold; return hold; }
+static bool muse_lvgl_hold_stopped(void) { assert(g_hold); return g_hold_stops; }
+static void muse_audio_power(bool on) { assert(on != g_audio_on); g_audio_on = on; ++g_audio_calls; }
+static bool g_audio_lock_held;     /* another task keeps the audio lock past any wait */
+static bool g_audio_reopen_held;   /* ...once the codecs closed: taken meanwhile */
+static bool muse_audio_power_within(bool on, int timeout_ms) {
+    assert(timeout_ms > 0);
+    if (g_audio_lock_held || (on && g_audio_reopen_held)) return false;
+    muse_audio_power(on);
+    return true;
+}
+static int muse_settings_brightness(void) { return 70; }
+#endif
 """
 
 CASES = r"""
@@ -524,6 +564,70 @@ static void rejected_ack_keeps_state(void) {
     assert(count(at, TORQUE) == 0);   /* nothing left to release */
 }
 
+#if MUSE_STACKCHAN_BRIDGE
+/* A person's power-off on a bridge build (video, or BLE audio without it). A render stop that isn't acknowledged, or
+ * an audio lock that stays held, closes and releases nothing, and the backlight comes back. Once both are done, the
+ * codecs close through muse_audio and the cut's torque-off and LEDs-off are the last writes; a cut that fails opens
+ * the codecs the same way, lets the render hold go and restores the backlight. */
+static void video_power_off(void) {
+    start();
+    g_mode = MUSE_MODE_SPEAKING;
+    loops(4);
+    g_hold_stops = false;
+    int at = g_nwrites;
+    assert(power_off() == ESP_ERR_TIMEOUT);
+    assert(!g_audio_calls && g_audio_on && !g_hold && g_bright_level == 70 && g_writes_at_pmu_off == -1);
+    for (int i = at; i < g_nwrites; i++) assert(g_writes[i].from_task);   /* the cut wrote nothing */
+    /* The audio lock held past the codecs' wait: the same, the codecs left as they are. */
+    g_hold_stops = true;
+    g_audio_lock_held = true;
+    g_bright_level = -1;
+    at = g_nwrites;
+    assert(power_off() == ESP_ERR_TIMEOUT);
+    assert(!g_audio_calls && g_audio_on && !g_hold && g_bright_level == 70 && g_writes_at_pmu_off == -1);
+    for (int i = at; i < g_nwrites; i++) assert(g_writes[i].from_task);
+    g_audio_lock_held = false;
+    g_bright_level = -1;
+    at = g_nwrites;
+    assert(power_off() == ESP_FAIL);
+    assert(g_audio_calls == 2 && g_audio_on && !g_hold && g_bright_level == 70 && g_writes_at_pmu_off > at);
+    int ours = 0;
+    for (int i = at; i < g_writes_at_pmu_off; i++) ours += !g_writes[i].from_task;
+    assert(ours == 3 && g_writes[g_writes_at_pmu_off - 1].kind == LED);
+    at = g_writes_at_pmu_off;
+    loops(4);
+    assert(count(at, TORQUE) == 2 && count(at, GOAL) >= 2);   /* released by the cut: the task takes torque back */
+    /* A cut that fails with the audio lock taken since the codecs closed: they stay closed, the panel and the
+     * backlight come back, and the input task's polls open them once the lock is free, once. */
+    g_audio_reopen_held = true;
+    g_bright_level = -1;
+    assert(power_off() == ESP_FAIL);
+    assert(!g_audio_on && !g_hold && g_bright_level == 70);
+    (void)poll_buttons();
+    assert(!g_audio_on);
+    g_audio_reopen_held = false;
+    (void)poll_buttons();
+    int calls = g_audio_calls;
+    (void)poll_buttons();
+    assert(g_audio_on && g_audio_calls == calls);
+}
+#endif
+
+static void conversation_at_startup(void) {
+    g_owner_call = true;
+    start();
+    assert(count(0, GOAL) == 0 && count(0, TORQUE) == 0);
+    loops(20);
+    assert(count(0, GOAL) == 0 && count(0, TORQUE) == 2);
+    for (int i = 0; i < g_nwrites; i++) if (g_writes[i].kind == TORQUE) assert(g_writes[i].value == 0);
+    int at = g_nwrites;
+    loops(20);assert(g_nwrites == at);
+    g_owner_call = false;
+    g_mode = MUSE_MODE_LISTENING;
+    loops(4);
+    assert(count(0, GOAL) >= 2 && count(at, TORQUE) == 2);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "limits")) writer_limits();
@@ -536,6 +640,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "low_battery")) low_battery_sequence();
     else if (!strcmp(argv[1], "park")) park_interleave();
     else if (!strcmp(argv[1], "rejected_ack")) rejected_ack_keeps_state();
+    else if (!strcmp(argv[1], "startup_call")) conversation_at_startup();
+#if MUSE_STACKCHAN_BRIDGE
+    else if (!strcmp(argv[1], "video_power_off")) video_power_off();
+#endif
     else return 2;
     return 0;
 }
@@ -551,14 +659,11 @@ class StackChanMotionTest(unittest.TestCase):
         source = BOARD.read_text()
         start = source.index('#define TAG "stackchan"')
         prelude = source[start:source.index("/* ----", start)]
-        # Without the power key's state: only the key reader uses it, and these cases don't take that.
-        prelude = re.sub(r"^static [^;\n]*\b(?:s_keys_stale|s_keys_stale_asked|s_key_read_us|s_hold_wanted|s_hold_applied)\b[^\n]*\n",
-                         "", prelude, flags=re.M)
         names = ("clamp_int", "scs_write_pos", "scs_set_torque", "scs_read_feedback", "pitch_stall_reset",
                  "pitch_check_stall", "py32_write_reg", "py32_write_reg8", "stackchan_set_leds_rgb",
-                 "motion_park", "stackchan_motion_task",
-                 "motion_release", "power_off_now", "motion_request", "motion_pause", "motion_resume",
-                 "power_off", "power_off_low_battery")
+                 "motion_park", "servos_quiet", "stackchan_conversation_quiet", "stackchan_motion_task",
+                 "set_brightness", "motion_release", "power_off_now", "motion_request", "motion_pause", "motion_resume",
+                 "power_off", "power_off_low_battery", "stale_keys_begin", "keys_stale", "key_hold_follows", "key_hold_sync", "stale_edges", "stale_keys_drain", "poll_buttons")
         # What the board takes from a shared header: the low-battery cut's hysteresis.
         shared = re.search(r"^#define MUSE_BATTERY_SHUTDOWN_HYSTERESIS_PCT\b.*$", POLICY.read_text(), re.M).group(0)
         code = HEADER + shared + "\n" + prelude + "\n".join(function(source, n) for n in names) + CASES
@@ -566,13 +671,15 @@ class StackChanMotionTest(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         out = Path(tmp.name)
         (out / "stackchan.c").write_text(code)
-        cls.exe = out / "stackchan"
-        subprocess.run([*cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-                        "-Wno-unused-parameter", "-g", *sanitizer_flags(), "-pthread",
-                        str(out / "stackchan.c"), "-o", str(cls.exe), "-lm"], check=True)
+        cls.exe, cls.video_exe = out / "stackchan", out / "stackchan_video"
+        # The stock build; the BLE profiles' video build.
+        for exe, extra in ((cls.exe, []), (cls.video_exe, ["-DCONFIG_MUSE_VIDEO=1", "-DMUSE_STACKCHAN_BRIDGE=1"])):
+            subprocess.run([*cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                            "-Wno-unused-parameter", "-g", *sanitizer_flags(), "-pthread", *extra,
+                            str(out / "stackchan.c"), "-o", str(exe), "-lm"], check=True)
 
-    def run_case(self, case):
-        result = subprocess.run([str(self.exe), case], capture_output=True, text=True, timeout=60)
+    def run_case(self, case, exe=None):
+        result = subprocess.run([str(exe or self.exe), case], capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_goals_stay_inside_each_servos_fixed_window(self):
@@ -590,6 +697,9 @@ class StackChanMotionTest(unittest.TestCase):
     def test_asleep_the_motion_task_writes_nothing_after_letting_go(self):
         self.run_case("asleep")
 
+    def test_a_call_at_startup_suppresses_delayed_centering(self):
+        self.run_case("startup_call")
+
     def test_a_reading_without_a_percentage_keeps_the_low_battery_guard(self):
         self.run_case("gaugeless")
 
@@ -604,6 +714,9 @@ class StackChanMotionTest(unittest.TestCase):
 
     def test_a_stop_seen_too_late_leaves_the_motion_tasks_own_state(self):
         self.run_case("rejected_ack")
+
+    def test_a_failed_power_off_on_a_video_build_restores_through_the_owners(self):
+        self.run_case("video_power_off", self.video_exe)
 
 
 if __name__ == "__main__":

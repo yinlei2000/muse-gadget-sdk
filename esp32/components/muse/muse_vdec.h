@@ -96,6 +96,11 @@ muse_vdec_t *muse_vdec_open(uint8_t codec, int max_w, int max_h);
  * pictures it handed out before may be freed by muse_vdec_decode, so wait for
  * their readers first. */
 bool muse_vdec_may_realloc(const muse_vdec_t *d, const uint8_t *buf, uint32_t len);
+/* True if an H.264 access unit (or a bottom band's, with or without a start
+ * code before it) is an IDR picture by the decoder's own reading: its first
+ * slice is an IDR slice, so it decodes on its own and nothing after it
+ * predicts from a picture before it. Reads buf only. */
+bool muse_vdec_h264_idr(const uint8_t *buf, uint32_t len);
 /* Optional H.264 reference-frame limit; no effect on VP8. Set before decode. */
 void muse_vdec_limit_refs(muse_vdec_t *d, unsigned max_refs);
 /* What H.264 sequence parameter sets ask a decoder from muse_vdec_open for. */

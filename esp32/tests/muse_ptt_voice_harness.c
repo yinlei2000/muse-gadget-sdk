@@ -110,6 +110,12 @@ static muse_mode_t mode;
 static int mode_sets;
 static int64_t first_mode_us = -1;
 static char caption[400];
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+static bool owner_call, call_mic = true;   /* the Live call muse_call.c reports (fakes below) */
+static muse_call_phase_t call_ph = MUSE_CALL_NONE;
+static int mute_frames = -1, mute_ups = -1;   /* 90: what the client had when the call's Mic went off */
+static void mute_mid_hold(void);   /* 90 (after the BLE fakes) */
+#endif
 static jmp_buf finish;
 static int injected_pending;   /* 1: an injected press is held back, delivered by deliver_injected() */
 static muse_input_event_t injected;
@@ -414,6 +420,11 @@ esp_err_t muse_audio_read(int16_t *p,size_t n) {
     if((scenario==84 || scenario==85 || scenario==89) && frame==45) idle_between = !muse_mic_ring_on() && level == 0;   /* between the presses */
     if(scenario==89 && !subcase && frame==30) lose_next_send = true;   /* the release posted at this frame below */
     if(scenario==89 && subcase=='a' && frame==5) lose_next_send = true;   /* ...or this one, before the hold threshold */
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    if(scenario==81 && frame==3) { owner_call=true; call_mic=false; call_ph=MUSE_CALL_LIVE; }   /* muted call starts mid-hold */
+    if(scenario==82 && frame==3) { owner_call=true; call_mic=true; call_ph=MUSE_CALL_LIVE; }    /* live call, Mic on, mid-hold */
+    if(scenario==90) mute_mid_hold();   /* the call's Mic goes off at a read of the connecting hold */
+#endif
     if(scenario==217 && frame==7) { muse_voice_notes_forget(); ready=true; }   /* another account, then Muse in reach */
     if(scenario==217 && frame==30) push(MUSE_PTT_UP);
 #if CONFIG_MUSE_WAKEWORD_ENABLE
@@ -613,6 +624,12 @@ void mg_voice_press_close(uint16_t id) {   /* the turn's normal end: its one up 
     if (wire_held_fake) (void)mg_voice_gesture(false);
     open_press = 0;
 }
+static int revokes;   /* 90: the turn's consent revoked (mg_voice_revoke) */
+void mg_voice_revoke(void) {   /* what it held goes unsent; its open utterance closed once: its up unless it went */
+    ++revokes;
+    if (open_press && wire_held_fake) (void)mg_voice_gesture(false);
+    open_press = 0;
+}
 void mg_voice_press_up(uint16_t id) {
     if (id && id == open_press) (void)mg_voice_gesture(false);   /* only while that press is still the one open */
 }
@@ -640,8 +657,9 @@ bool mg_voice_audio(const int16_t *pcm, size_t frames) {
 }
 bool mg_ble_haptic_talk_cue(uint16_t ms) { (void)ms; return false; }   /* no haptics core: the board buzzes */
 static long reply_pos;   /* the barge-in model below (a tentative definition) */
+static bool mg_end_kept = true;   /* the last mg_voice_end's keep */
 void mg_voice_end(bool keep) {
-    (void)keep; assert(!muse_mic_ring_on());
+    mg_end_kept = keep; assert(!muse_mic_ring_on());
     if (mg_ends < 4) {
         mg_turn_frames[mg_ends] = mg_frames;
         mg_turn_post[mg_ends] = mg_frames - mg_frames_at_up;
@@ -693,6 +711,27 @@ bool mg_voice_client_linked(void) { return client_ready || client_linked; }
 static bool set_up = true;   /* a device token stored */
 bool muse_link_token_stored(void) { return set_up; }
 void mg_voice_face(const char *what) { (void)what; }
+
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+/* A Live call as muse_call.c reports it, set by the scenario (and, for 81,
+ * at a read during the press's hold). The Stack-Chan's owner call has its own
+ * Mic (muse_call_mic_enabled); no subtitles here. */
+muse_call_phase_t muse_call_phase(int *live_s) { if (live_s) *live_s = 0; return call_ph; }
+bool muse_call_active(void) { return call_ph != MUSE_CALL_NONE; }
+bool muse_call_ended_within(int ms) { (void)ms; return false; }
+bool muse_call_owner_active(void) { return owner_call && call_ph != MUSE_CALL_NONE; }
+bool muse_call_mic_enabled(void) { return call_mic && muse_call_owner_active(); }
+bool muse_subs_band_holds(void) { return false; }
+void muse_subs_talk_pause(bool on) { (void)on; }
+void muse_subs_talk_press(void) {}
+/* 90: the call's Mic goes off at the third read of the hold's capture, while
+ * the key is still down. */
+static void mute_mid_hold(void) {
+    if (mg_begins == 1 && mute_frames < 0 && frame == mg_turn_first_read[0] + 3) {
+        call_mic = false; mute_frames = mg_frames; mute_ups = gestures_up;
+    }
+}
+#endif
 
 /* One press (marked as a call press where push-to-talk calls are on) through
  * the voice task; returns where it went. */
@@ -1751,6 +1790,54 @@ int main(int argc,char **argv) {
                post1 * 1000 / MUSE_AUDIO_RATE, gap_reads, pre2 * 1000 / MUSE_AUDIO_RATE);
         return 0;
     }
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    if ((scenario>=80 && scenario<=83) || scenario==91) {
+        /* The owner call's Mic decides a press at the press and again at its
+         * admission after the hold: refused, a press sends no gesture, claims
+         * nothing (the call's reply plays on) and opens no note or capture. */
+        mg_route_t r = MG_ROUTE_NONE;
+        switch (scenario) {
+        case 80: owner_call = true; call_mic = false; call_ph = MUSE_CALL_LIVE;   /* muted before the press */
+                 r = route_press(MG_POLICY_AUTO, true, true, false); break;
+        case 81: r = route_press(MG_POLICY_AUTO, false, true, false); break;     /* a Wi-Fi press, then a muted call */
+        case 82: r = route_press(MG_POLICY_AUTO, false, true, false); break;     /* a Wi-Fi press, then a live call */
+        case 83: owner_call = true; call_ph = MUSE_CALL_LIVE;                    /* Mic on, BLE: the call's talk */
+                 r = route_press(MG_POLICY_AUTO, true, true, false); break;
+        case 91: owner_call = true; call_ph = MUSE_CALL_CONNECTING;              /* connecting: its joining speech */
+                 r = route_press(MG_POLICY_AUTO, true, true, false); break;
+        }
+        bool refused = scenario != 83 && scenario != 91;
+        if (refused) {
+            if (!(gestures_down == 0 && claims == 0 && mg_begins == 0 && notes == 0 && !muse_mic_ring_on()))
+                fprintf(stderr, "%d: route %d down %d claims %d begins %d notes %d caption '%s'\n", scenario, r,
+                        gestures_down, claims, mg_begins, notes, caption);
+            assert(gestures_down == 0 && claims == 0 && mg_begins == 0 && notes == 0 && !muse_mic_ring_on());
+            assert(!strcmp(caption, scenario == 82 ? "Connecting" : "Call microphone is off"));
+        } else {
+            assert(r == MG_ROUTE_BLE && gestures_down == 1 && claims == 1 && mg_begins == 1 && mg_ends == 1 && !notes);
+        }
+        return 0;
+    }
+    if (scenario==90) {
+        /* Muted during a connecting hold already admitted (the call's joining
+         * speech): the turn ends at once, as one the device ended (its one
+         * button_up, then stop_mic), nothing read after the mute goes, what it
+         * queued and hasn't gone is revoked (mg_voice_revoke: never sent, the
+         * real outbox's side in test_mg_press_transport's joining_mute), the
+         * turn isn't kept, and the release later sends nothing more. */
+        owner_call = true; call_ph = MUSE_CALL_CONNECTING;
+        mg_route_t r = route_press(MG_POLICY_AUTO, true, true, false);
+        bool ok = r == MG_ROUTE_BLE && mute_frames > 0 && mute_ups == 0 && mg_frames == mute_frames &&
+                  !strcmp(mg_order, "DUE") && gestures_down == 1 && gestures_up == 1 && mg_begins == 1 &&
+                  mg_ends == 1 && revokes == 1 && !mg_end_kept && !muse_mic_ring_on();
+        if (!ok)
+            fprintf(stderr, "90: route %d frames %d (at the mute %d, ups %d) order '%s' ups %d begins %d ends %d "
+                    "revokes %d kept %d\n", r, mg_frames, mute_frames, mute_ups, mg_order, gestures_up, mg_begins,
+                    mg_ends, revokes, mg_end_kept);
+        assert(ok);
+        return 0;
+    }
+#endif
     if (scenario>=60 && scenario<=66) {
         bool realtime_ptt = CONFIG_MUSE_REALTIME_VOICE && CONFIG_MUSE_BOARD_M5STACK_STOPWATCH && !notes_mode;
         mg_route_t r = MG_ROUTE_NONE;

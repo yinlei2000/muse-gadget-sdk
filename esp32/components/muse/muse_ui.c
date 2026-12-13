@@ -235,6 +235,9 @@ bool muse_ui_face_active(void)
  * keyboard, the passcode or the menu. From LVGL's read. */
 static bool touch_shareable(void)
 {
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN && CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    if (muse_call_active()) return false;   /* native call controls, never remote HOME/UI touch */
+#endif
     return muse_ui_face_active() && !muse_menu_is_open() && !muse_passcode_ui_covering()
            && !muse_passcode_ui_locked_face();
 }
@@ -3603,11 +3606,11 @@ static void update_chrome(float now)
     }
     lv_obj_set_flag(s_pair, LV_OBJ_FLAG_HIDDEN, !b.passkey && !confirm && !let_go && !upd);
     sync_card();   /* the subtitle band and the call's controls go at once */
-    /* The confirm press counts only while the card is on show: drawn, not under the video view
-     * (it writes the panel past LVGL) or a subtitle band, the screen lit. */
+    /* The confirm press counts only while the card is on show: drawn, not under the video's own
+     * drawing (it writes the panel past LVGL; muse_video_covers_ui) or a subtitle band, the screen lit. */
     bool covered = muse_state_asleep();
 #if CONFIG_MUSE_VIDEO
-    covered |= muse_video_is_open();
+    covered |= muse_video_covers_ui();
 #endif
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     covered |= muse_subs_band_drawn();
@@ -4088,6 +4091,14 @@ bool muse_ui_update_prompt_shown(void)
 bool muse_ui_card_shown(void)
 {
     return atomic_load(&s_card_shown);
+}
+
+void muse_ui_prompts_covered(void)
+{
+    /* The caller holds the LVGL lock, so LVGL's tick isn't running: its prompt state is ours here. */
+    prompt_hidden();
+    ask_hidden();
+    s_ok_down = false;   /* a touch down on Confirm before the panel was taken confirms nothing at its lift */
 }
 
 #if LV_USE_SNAPSHOT
