@@ -20,10 +20,12 @@
 #include "muse_passcode_ui.h"
 #include "muse_touch_script.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "esp_timer.h"
@@ -49,6 +51,23 @@ static bool s_user_down;               /* the last read's finger (the panel's or
 static bool s_sink_down;               /* the sink's last sample was a press */
 static bool s_held;                    /* a passcode screen took the panel: nothing reaches the sink until a lift */
 static muse_touch_ring_t s_downs;      /* recent touch-downs (a call's start/end line counts them) */
+/* Checked reads (muse_touch_sample), kept apart for each task that reads:
+ * LVGL's own, and the input task's polls while video holds LVGL paused. Around
+ * a render handoff both can read; each task's record is written only by that
+ * task, so one read's result never lands on another's sample. A record keeps
+ * samples and freshness only: whether a read failed is the read's own word
+ * (s_report), so it holds for a task with no record too. */
+typedef struct {
+    TaskHandle_t task;
+    muse_touch_sample_t sample;
+    uint32_t at;                      /* the read under way: its number, taken before the board's read */
+    uint32_t up_at, contact_up;       /* the last checked release; the one before the last down */
+    bool down, up_checked, contact_checked, lifted;
+} touch_reader_t;
+#define TOUCH_READERS 4
+static touch_reader_t s_readers[TOUCH_READERS];
+static portMUX_TYPE s_readers_mux = portMUX_INITIALIZER_UNLOCKED;
+static atomic_uint s_reads;           /* reads begun so far, every task's: one order for arming */
 
 /* A user's touch-down (the panel's, or a bench press: automation behaves like
  * a user): link modes sleep -> ready, through the input task. */
@@ -105,6 +124,159 @@ static void hold_back(void)
 }
 
 static bool (*volatile s_shareable)(void);
+static atomic_bool s_lost_pending;   /* a read failed: LVGL's press under way is lost (read_cb) */
+/* The prompts' touch order (muse_input_touch_sample) takes each read's showing before the read and its sample after
+ * it: two tasks reading the panel (LVGL's, and a direct-video poll while LVGL is paused) must not land a sample read
+ * under an older showing after one read under a newer showing, or a lift could be followed by a press seen before
+ * it. Each read takes the showing, reads the panel and samples under this lock; one that can't take it in time makes
+ * no read (no board read beside the one under way, so no lift and no touch): LVGL's own tells LVGL what its last read
+ * did and loses its press (no click, at its real release), any other returns none. NULL until muse_touch_attach: no
+ * read yet. */
+static SemaphoreHandle_t s_order_lock;
+#define ORDER_WAIT_MS 30
+/* The board's word on the read under way (muse_touch_read_status): 0 none, 1 ok, 2 failed. Only with the order held:
+ * cleared once a read takes it, set from inside the board's read, taken before the read gives it back. */
+static uint8_t s_report;
+/* What LVGL's own last read told it (read_cb, LVGL's task only): a read of LVGL's that can't take the order, or that
+ * the board said failed, tells it the same again, so a finger held across that read stays one press, which its real
+ * release ends, or LVGL_LOST_READS such reads in a row (lvgl_unread). */
+static bool s_lvgl_down;
+static int32_t s_lvgl_x, s_lvgl_y;
+/* Reads of LVGL's in a row with nothing it can use, while it was told a press, before that press ends as lost (no
+ * click), as muse_lcd_touch_read's MUSE_LCD_TOUCH_LOST_READS. LVGL's task only. */
+#define LVGL_LOST_READS 3
+static uint8_t s_lvgl_missed;   /* such reads in a row */
+static bool s_lvgl_gone;        /* a press they ended, its finger not yet read up: no finger for LVGL until then */
+
+static bool order_take(void)
+{
+    return !s_order_lock || xSemaphoreTake(s_order_lock, pdMS_TO_TICKS(ORDER_WAIT_MS)) == pdTRUE;
+}
+
+static void order_give(bool held)
+{
+    if (held && s_order_lock) {
+        xSemaphoreGive(s_order_lock);
+    }
+}
+
+/* LVGL's read with nothing it can use (it couldn't take the order, or the board said its read failed): LVGL is told
+ * what its last read told it, and its press under way ends as lost (read_panel sets LVGL's wait). The
+ * LVGL_LOST_READS-th in a row with a press told ends that press now: RELEASED, with the wait set, is PRESS_LOST and no
+ * click. Its finger then stays out until a read that works shows none (s_lvgl_gone), so it starts no new press. */
+static void lvgl_unread(lv_indev_data_t *data)
+{
+    if (s_lvgl_down && ++s_lvgl_missed >= LVGL_LOST_READS) {
+        s_lvgl_gone = true;
+    }
+    data->state = s_lvgl_down && !s_lvgl_gone ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    data->point.x = s_lvgl_x;
+    data->point.y = s_lvgl_y;
+}
+
+/* The calling task's record; claim: take a free one if it has none. NULL when
+ * all are taken by other tasks: its reads then count as UNKNOWN. */
+static touch_reader_t *reader(bool claim)
+{
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    touch_reader_t *r = NULL;
+    portENTER_CRITICAL(&s_readers_mux);
+    for (int i = 0; i < TOUCH_READERS && !r; i++) {
+        if (s_readers[i].task == me) r = &s_readers[i];
+    }
+    for (int i = 0; i < TOUCH_READERS && !r && claim; i++) {
+        if (!s_readers[i].task) {
+            s_readers[i].task = me;
+            r = &s_readers[i];
+        }
+    }
+    portEXIT_CRITICAL(&s_readers_mux);
+    return r;
+}
+
+/* Before the board's read: its number, taken now so that a control armed while the read is under way
+ * (muse_touch_reads) never counts it as one made after the arming. */
+static touch_reader_t *read_begin(void)
+{
+    touch_reader_t *r = reader(true);
+    uint32_t n = atomic_fetch_add(&s_reads, 1) + 1;
+    if (r) {
+        r->at = n;
+    }
+    return r;
+}
+
+/* What the board said about the read it just made (s_report, taken before the order went). */
+static muse_touch_sample_t read_kind(uint8_t report)
+{
+    return report == 1 ? MUSE_TOUCH_SAMPLE_PHYSICAL : MUSE_TOUCH_SAMPLE_UNKNOWN;
+}
+
+/* The board said the read it just made failed (muse_touch_read_status): no touch from it for anyone, whichever task
+ * read, and LVGL's press under way ends as lost (no click). A board that says nothing: no. */
+static bool read_failed(uint8_t report)
+{
+    return report == 2;
+}
+
+void muse_touch_read_status(bool ok)
+{
+    s_report = ok ? 1 : 2;   /* from inside the board's read, which holds the order (read_panel, muse_touch_poll) */
+    if (!ok) {
+        muse_input_touch_unread();   /* the prompts' order: the sample that follows counts for nothing */
+    }
+}
+
+/* One read's kind and level, in its task's record (r: read_begin's, so a release counts from the read's own number).
+ * A contact counts as checked from a checked release through checked reads only; anything else spoils it until the
+ * next checked release (a failed read reported as a lift is no lift). */
+static void note_sample(touch_reader_t *r, muse_touch_sample_t kind, bool down)
+{
+    if (!r) return;
+    bool checked = kind == MUSE_TOUCH_SAMPLE_PHYSICAL;
+    r->sample = kind;
+    r->lifted = r->down && !down;
+    if (down && !r->down) {
+        r->contact_up = r->up_at;
+        r->contact_checked = checked && r->up_checked;
+    } else if (r->down) {
+        r->contact_checked = r->contact_checked && checked;
+    }
+    if (!down) {
+        r->up_checked = checked;
+        r->up_at = r->at;
+    }
+    r->down = down;
+}
+
+/* A read that couldn't take the order read nothing (r: read_begin's): this task's last read is no checked read, and
+ * the contact under way or just lifted no longer counts, now that a read of it saw nothing. No release is made up: a
+ * finger down before stays down until a read shows it lifted. */
+static void note_no_read(touch_reader_t *r)
+{
+    if (!r) return;
+    r->sample = MUSE_TOUCH_SAMPLE_UNKNOWN;
+    r->lifted = false;
+    r->contact_checked = false;
+}
+
+muse_touch_sample_t muse_touch_sample(void)
+{
+    const touch_reader_t *r = reader(false);
+    return r ? r->sample : MUSE_TOUCH_SAMPLE_UNKNOWN;
+}
+
+uint32_t muse_touch_reads(void)
+{
+    return atomic_load(&s_reads);
+}
+
+bool muse_touch_contact_fresh(uint32_t armed)
+{
+    const touch_reader_t *r = reader(false);
+    return r && r->contact_checked && r->sample == MUSE_TOUCH_SAMPLE_PHYSICAL && (r->down || r->lifted) &&
+           (int32_t)(r->contact_up - armed) > 0;
+}
 
 void muse_touch_set_shareable(bool (*shareable)(void))
 {
@@ -131,38 +303,105 @@ static void feed(const lv_indev_data_t *d)
     }
 }
 
-/* LVGL's read, through the board's. A bench press (muse_touch_press) takes
- * the panel's place while it lasts, for Muse's own screens only. */
-static void read_cb(lv_indev_t *indev, lv_indev_data_t *data)
+/* A read of the panel, through the board's. A bench press (muse_touch_press) takes the panel's place while it lasts,
+ * for Muse's own screens only. lvgl: LVGL's own read (read_cb), the only one where this code may end LVGL's press as
+ * lost; else another task's (muse_touch_read_direct), where it leaves LVGL's input device alone (the board's read
+ * callback may still end LVGL's press). False: no touch from it, for anyone: it couldn't take the prompts' order in
+ * time and made no read of the panel (a bench press in the panel's place still answers), or the board said its read
+ * failed (muse_touch_read_status). */
+static bool read_panel(lv_indev_t *indev, lv_indev_data_t *data, bool lvgl)
 {
     int64_t now = esp_timer_get_time();
     s_lvgl_read_t = now;
-    uint32_t seq = muse_link_prompt_seq();   /* before the read: a touch-down after a read with no finger began after it */
-    s_board_read(indev, data);
+    touch_reader_t *r = read_begin();
+    bool ordered = order_take();
+    uint8_t report = 0;
+    if (ordered) {
+        s_report = 0;
+        /* The showing before the read: a touch-down after a read with no finger began after it. */
+        uint32_t seq = muse_link_prompt_seq();
+        s_board_read(indev, data);
+        report = s_report;   /* this read's word, before the order goes */
+        /* The panel's own reading, whatever a script shows: a scripted lift is no lift of a finger on the glass. A read
+         * the board said failed counts for nothing there (muse_touch_read_status). */
+        muse_input_touch_sample(data->state == LV_INDEV_STATE_PRESSED, seq);
+        if (read_failed(report)) {
+            atomic_store(&s_lost_pending, true);   /* before the order goes: no later read can come between */
+        }
+        order_give(true);
+    } else if (!lvgl) {
+        data->state = LV_INDEV_STATE_RELEASED;   /* no read of the panel beside the one that has it */
+    }
     int x = 0, y = 0;
     portENTER_CRITICAL(&s_press_mux);
     int scripted = muse_touch_script_at(&s_press, now, &x, &y);
     portEXIT_CRITICAL(&s_press_mux);
-    s_real = scripted < 0;   /* this read's touch: the panel's, or a bench press */
-    /* The panel's own reading, whatever a script shows: a scripted lift is no lift of a finger on the glass. */
-    muse_input_touch_sample(data->state == LV_INDEV_STATE_PRESSED, seq);
+    if (lvgl) {
+        s_real = scripted < 0;   /* LVGL's read's touch (muse_touch_real): the panel's, or a bench press */
+    }
+    /* Only inside LVGL's own read of this panel (a direct-video poll reads it on another task, LVGL paused): the
+     * press under way ends as lost, no click, now or at LVGL's next read after one that failed elsewhere; and so
+     * does LVGL's press when its own read couldn't take the order (it read nothing). */
+    if (lvgl && scripted < 0 && lv_indev_active() == indev &&
+        (atomic_exchange(&s_lost_pending, false) || !ordered)) {
+        lv_indev_wait_release(indev);
+    }
     if (scripted >= 0) {
+        note_sample(r, MUSE_TOUCH_SAMPLE_SYNTHETIC, scripted != 0);
         user_touch(scripted != 0);
         data->state = scripted ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
         data->point.x = (int32_t)x;
         data->point.y = (int32_t)y;
         data->continue_reading = false;
-        return;   /* not the phone's: no sample for the sink */
+        return true;   /* not the phone's: no sample for the sink */
     }
-    user_touch(data->state == LV_INDEV_STATE_PRESSED);   /* a UI stream's touch too: the phone's picture takes it */
+    if (!ordered) {
+        if (lvgl) {
+            /* No read of the panel beside the one that has it: LVGL is told what its last read told it, and its press
+             * ends as lost (above), so the next read that has the order decides the lift. */
+            lvgl_unread(data);
+        }
+        note_no_read(r);
+        return false;
+    }
+    bool failed = read_failed(report);
+    bool finger = data->state == LV_INDEV_STATE_PRESSED;
+    /* The finger's, before a UI stream takes it. */
+    note_sample(r, read_kind(report), finger);
+    if (failed && lvgl) {
+        /* LVGL is told what its last read told it, as when its read can't take the order: its press ends as lost
+         * (above) and stays lost while the finger stays, until a read that works shows the lift. */
+        lvgl_unread(data);
+    } else if (lvgl) {
+        s_lvgl_missed = 0;
+        s_lvgl_gone = s_lvgl_gone && finger;   /* read up: the finger failed reads lost is gone (read_cb) */
+    }
+    if (!failed) {
+        user_touch(finger);   /* a UI stream's touch too: the phone's picture takes it */
+    }
     if (passcode_owns()) {
         hold_back();
-        return;
+        return !failed;
     }
-    feed(data);
+    if (!failed) {
+        feed(data);   /* a failed read: the sink keeps the touch it has until a read that works */
+    }
     if (ui_stream()) {
         data->state = LV_INDEV_STATE_RELEASED;   /* the phone's picture has the touches */
     }
+    return !failed;
+}
+
+/* LVGL's read, through the board's (muse_touch_attach puts it in the board's place). */
+static void read_cb(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    read_panel(indev, data, true);
+    if (s_lvgl_gone && s_real) {
+        data->state = LV_INDEV_STATE_RELEASED;   /* the finger of a press failed reads ended: no new press for it */
+    }
+    s_lvgl_down = data->state == LV_INDEV_STATE_PRESSED;   /* what LVGL is told: a read without the order repeats it */
+    s_lvgl_x = data->point.x;
+    s_lvgl_y = data->point.y;
 }
 
 bool muse_touch_real(void)
@@ -184,9 +423,26 @@ void muse_touch_attach(lv_indev_t *indev)
     if (!cb) {
         return;
     }
+    static StaticSemaphore_t order_lock;
+    s_order_lock = xSemaphoreCreateMutexStatic(&order_lock);
     s_indev = indev;
     s_board_read = cb;
     lv_indev_set_read_cb(indev, read_cb);
+}
+
+bool muse_touch_read_direct(bool *down, int32_t *x, int32_t *y)
+{
+    if (!s_indev) {
+        return false;
+    }
+    lv_indev_data_t d = { .state = LV_INDEV_STATE_RELEASED };
+    if (!read_panel(s_indev, &d, false)) {
+        return false;
+    }
+    *down = d.state == LV_INDEV_STATE_PRESSED;
+    *x = d.point.x;
+    *y = d.point.y;
+    return true;
 }
 
 void muse_touch_poll(void)
@@ -208,15 +464,32 @@ void muse_touch_poll(void)
         return;
     }
     lv_indev_data_t d = { .state = LV_INDEV_STATE_RELEASED };
+    touch_reader_t *r = read_begin();
+    if (!order_take()) {
+        note_no_read(r);
+        return;   /* another task's read has the panel: no read beside it */
+    }
+    s_report = 0;
     uint32_t seq = muse_link_prompt_seq();
     s_board_read(s_indev, &d);
-    user_touch(d.state == LV_INDEV_STATE_PRESSED);
-    muse_input_touch_sample(d.state == LV_INDEV_STATE_PRESSED, seq);
+    uint8_t report = s_report;
+    bool failed = read_failed(report);
+    note_sample(r, read_kind(report), d.state == LV_INDEV_STATE_PRESSED);
+    if (!failed) {
+        user_touch(d.state == LV_INDEV_STATE_PRESSED);
+    }
+    muse_input_touch_sample(d.state == LV_INDEV_STATE_PRESSED, seq);   /* a failed read: for nothing (read_panel) */
+    if (failed) {
+        atomic_store(&s_lost_pending, true);   /* LVGL's press, if any, ends at its next read */
+    }
+    order_give(true);
     if (passcode_owns()) {
         hold_back();
         return;   /* the lock or a keypad is taking the screen back from the video view */
     }
-    feed(&d);
+    if (!failed) {
+        feed(&d);   /* as read_panel: a failed read is no touch for the sink */
+    }
 }
 
 typedef struct {

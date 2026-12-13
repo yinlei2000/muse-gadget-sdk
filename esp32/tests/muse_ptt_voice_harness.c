@@ -69,6 +69,7 @@ void muse_f2_arm(int restart_s) { (void)restart_s; }
 void muse_f2_print_result(void) {}
 struct test_queue { muse_input_event_t items[64]; int n; } queue;
 static int scenario, frame, starts, ends, allocations, notes, writes, delivered, tail_reads;
+static char subcase;   /* a scenario's variant: the letter after its number (89a, 89b), 0 for none */
 static int64_t clock_us;
 /* main's scenarios carried here are numbered 100 + theirs (141-149, 164-169, 185-215). */
 static float ring_values[32];   /* the reply's progress ring, scripted (143-147, #334) */
@@ -122,8 +123,10 @@ static void push(muse_ptt_t type) { muse_input_event_t e = {.type=type, .epoch=m
  * would, with its own time, even in the middle of a read). */
 static int64_t first_read_us, up_at_us;
 static int fail_until_frame;   /* reads fail (the codecs not open yet) up to this frame */
+static bool lose_next_send;   /* 89: the input queue has no room for the next edge */
 BaseType_t xQueueSend(QueueHandle_t q, const void *p, TickType_t t) {
     (void)t;
+    if (lose_next_send) { lose_next_send = false; return 0; }
     if (q->n == (scenario>=30 && scenario<=34 ? 16 : 64)) return 0;
     q->items[q->n++] = *(const muse_input_event_t *)p;
     injected = *(const muse_input_event_t *)p;
@@ -401,12 +404,16 @@ static void reply_tick(void);
 static void reply_tick(void) {}
 #endif
 static int synthetic_up_frame;   /* 192: the hands-free release after a barge-in's settle */
+static bool idle_between;   /* 84, 85, 89: no ring and no level between the first press and the next */
 esp_err_t muse_audio_read(int16_t *p,size_t n) {
     int64_t before=clock_us;
     reply_tick();   /* the reply's 20 ms on the speaker, unless held */
     ++frame; clock_us+=scenario==141?0:scenario==22?1000:20000; assert(frame<1200);
     if (frame==1 && first_read_us) clock_us=before+first_read_us;
     if(scenario==141 && frame==2) push(MUSE_PTT_UP);
+    if((scenario==84 || scenario==85 || scenario==89) && frame==45) idle_between = !muse_mic_ring_on() && level == 0;   /* between the presses */
+    if(scenario==89 && !subcase && frame==30) lose_next_send = true;   /* the release posted at this frame below */
+    if(scenario==89 && subcase=='a' && frame==5) lose_next_send = true;   /* ...or this one, before the hold threshold */
     if(scenario==217 && frame==7) { muse_voice_notes_forget(); ready=true; }   /* another account, then Muse in reach */
     if(scenario==217 && frame==30) push(MUSE_PTT_UP);
 #if CONFIG_MUSE_WAKEWORD_ENABLE
@@ -554,12 +561,14 @@ int mg_ble_reply_stats(bool json, char *out, size_t n) { return snprintf(out, n,
 #include "mg_route.h"
 static mg_policy_t route_policy = MG_POLICY_AUTO;
 static bool client_ready, client_linked, queue_on;   /* client_linked: its BLE link up, not ready */
+static bool held_ok;   /* 88: a press during the connect burst may be a held live turn (set up) */
 static int mg_begins, mg_ends, mg_frames, gestures_down, gestures_up;
 static mg_route_t mg_route_seen = MG_ROUTE_NONE, mg_begun = MG_ROUTE_NONE;
 mg_route_t mg_voice_route(bool wifi_ready) {
     mg_route_inputs_t in = { .wifi_ready = wifi_ready, .client_connected = client_ready || client_linked,
                              .client_ready = client_ready,
-                             .ptt_enabled = client_ready, .queue_available = queue_on, .queue_enabled = queue_on };
+                             .ptt_enabled = client_ready, .queue_available = queue_on, .queue_enabled = queue_on,
+                             .held_ok = held_ok };
     return mg_route_seen = mg_route_decide(route_policy, &in);
 }
 /* What the client sees, in order: D button_down, U button_up, E the capture's end ([stop_mic]). */
@@ -568,19 +577,65 @@ static int mg_audio_fail_at;   /* the client stops the capture at this audio fra
 static void mg_order_add(char c) { size_t n = strlen(mg_order); if (n + 1 < sizeof(mg_order)) { mg_order[n] = c; mg_order[n + 1] = 0; } }
 static int mg_frames_at_up = -1;   /* audio frames the client had when button_up went */
 static int mg_turn_frames[4], mg_turn_post[4], mg_turn_end_read[4], mg_turn_first_read[4];   /* per turn (scenario 73) */
+/* The gadget's BLE stack can't take the next press in order (the last press's ends still owed, the capture's queue
+ * full): its button_down is refused, and so is its capture (mg_proto_live_begin_fmt); one press, then taken again. */
+static bool press_refused;
+static bool wire_held_fake;   /* the client heard a button_down without its button_up */
+static int refused_downs;
+static bool held_open;   /* 88: a held live turn begun (mg_voice_held_begin), not yet live, queued or dropped */
 bool mg_voice_gesture(bool down) {
+    if (down && press_refused) { ++refused_downs; return false; }
     if (down) ++gestures_down; else { ++gestures_up; mg_frames_at_up = mg_frames; }
+    wire_held_fake = down && client_ready;
     mg_order_add(down ? 'D' : 'U');
-    return client_ready;
+    return client_ready || held_open;   /* a held live turn takes it, held until the turn goes live */
+}
+static int presses_refused;
+static int held_begins, held_drops;
+static int abandons;   /* a taken press whose capture couldn't start: closed by the protocol */
+/* mg_proto's press record, as far as these see it: the press open now (its id), closed by its rollback. */
+static uint16_t open_press, next_press;
+static bool lose_release_at_down;   /* 89b: the release is lost to a full input queue as the button_down is taken */
+uint16_t mg_voice_press_down(void) {
+    if (!mg_voice_gesture(true)) return 0;
+    if (lose_release_at_down) { lose_release_at_down = false; lose_next_send = true; post(MUSE_PTT_UP, false); }
+    return open_press = ++next_press;
+}
+void mg_voice_press_abandon(uint16_t id) {
+    if (!id || id != open_press) return;   /* not the press open now */
+    open_press = 0;
+    ++abandons;
+    if (wire_held_fake) { mg_order_add('U'); wire_held_fake = false; }   /* its up, unless its release sent it */
+    mg_order_add('E');                                                    /* its stop_mic */
+}
+void mg_voice_press_close(uint16_t id) {   /* the turn's normal end: its one up unless it went, then over */
+    if (!id || id != open_press) return;
+    if (wire_held_fake) (void)mg_voice_gesture(false);
+    open_press = 0;
+}
+void mg_voice_press_up(uint16_t id) {
+    if (id && id == open_press) (void)mg_voice_gesture(false);   /* only while that press is still the one open */
+}
+static bool release_in_begin;   /* 86: the release comes (input task) while the capture fails to start */
+static bool begin_fails;   /* 85: the client's capture can't start (mg_voice_begin false) */
+static int begins_failed;
+void mg_voice_press_refused(void) {   /* the ends went: taken again; a held turn the press began is dropped */
+    ++presses_refused; press_refused = false;
+    if (held_open) { held_open = false; ++held_drops; }
 }
 bool mg_voice_begin(mg_route_t route, bool from_client) {
     (void)from_client;
+    if (press_refused) { press_refused = false; return false; }
+    if (begin_fails) { begin_fails = false; ++begins_failed; return false; }
+    if (release_in_begin) { release_in_begin = false; muse_voice_talk_released(); ++begins_failed; return false; }
     if (mg_begins < 4) mg_turn_first_read[mg_begins] = frame;
     ++mg_begins; mg_begun = route; return true;
 }
 /* The mic ring is up while anything goes to the client, and down by the end. */
+static int voided_frames;   /* a press's audio sent once muse_input voided its gesture (89) */
 bool mg_voice_audio(const int16_t *pcm, size_t frames) {
     (void)pcm; assert(muse_mic_ring_on()); mg_frames += (int)frames;
+    if (s_press_input_epoch != muse_input_call_epoch()) voided_frames += (int)frames;
     return !(mg_audio_fail_at && frame >= mg_audio_fail_at);
 }
 bool mg_ble_haptic_talk_cue(uint16_t ms) { (void)ms; return false; }   /* no haptics core: the board buzzes */
@@ -599,10 +654,10 @@ void mg_voice_claim(bool claim) { (void)claim; }
 /* The bench guard (ptt.minrise) off: its protocol is test_mg_ble's mg_proto_harness test_minrise. */
 bool mg_voice_hold(void) { return false; }
 bool mg_voice_turn_dropped(void) { return false; }
-/* The held live turn: not modeled here (its routing and protocol are test_mg_ble's). */
-bool mg_voice_held_begin(void) { return false; }
+/* The held live turn: only whether one is open (its routing and protocol are test_mg_ble's); none begins while an
+ * earlier press's is still open. */
+bool mg_voice_held_begin(void) { if (!held_ok || held_open) return false; ++held_begins; return held_open = true; }
 bool mg_voice_turn_queued(void) { return false; }
-void mg_voice_press_refused(void) {}   /* (no held turn to drop: neither is modeled) */
 /*
  * The barge-in echo rule: a client's reply,
  * modeled as a sample counter that the speaker advances 320 samples (20 ms)
@@ -654,7 +709,8 @@ static mg_route_t route_press(mg_policy_t policy, bool client, bool wifi, bool q
 #endif
 
 int main(int argc,char **argv) {
-    assert(argc==2); scenario=atoi(argv[1]); s_queue=input_queue=&queue; ready=true;
+    assert(argc==2); scenario=atoi(argv[1]); subcase=argv[1][strspn(argv[1],"0123456789")];
+    s_queue=input_queue=&queue; ready=true;
     s_pre=calloc(PRE_CAP_CHUNKS,sizeof(*s_pre));
 #if CONFIG_MUSE_RESEND_NOTES
     if(scenario>=210 && scenario<=218) {
@@ -1300,7 +1356,7 @@ int main(int argc,char **argv) {
         fail_until_frame = scenario == 44 ? 30 : 100000;
         terminate_after = scenario == 44 ? 60 : 200;
         terminate_task = true;
-        if (!setjmp(finish)) mg_turn(MG_ROUTE_BLE, true, false, false);
+        if (!setjmp(finish)) mg_turn(MG_ROUTE_BLE, true, false, false, false);
         if (scenario == 44) assert(mg_frames > 0);
         else assert(mg_frames == 0 && frame == MIC_OPEN_GRACE_READS);
         return 0;
@@ -1491,6 +1547,176 @@ int main(int argc,char **argv) {
         assert(post_frames >= BLE_POSTROLL_FRAMES - MUSE_AUDIO_CHUNK && post_frames <= BLE_POSTROLL_FRAMES + MUSE_AUDIO_CHUNK);
         assert(!muse_mic_ring_on());
         printf("72: %d frames (%d ms) after the release, then stop_mic\n", post_frames, post_frames * 1000 / MUSE_AUDIO_RATE);
+        return 0;
+    }
+    if (scenario == 86) {
+        /* The release comes while the taken press's capture fails to start: its button_up goes from the release,
+         * and the failed turn still closes it with its stop_mic, before the next press's button_down. */
+        client_ready = true;
+        route_policy = MG_POLICY_BLE_ONLY;
+        release_in_begin = true;
+        frame = 0; terminate_after = 160;
+        terminate_task = true;
+        post(MUSE_PTT_DOWN, false); up_at_frame = 30;
+        down_at_frame = 60; down_up_after = 30;
+        if (!setjmp(finish)) voice_task(NULL);
+        if (!(begins_failed == 1 && abandons == 1 && !strcmp(mg_order, "DUEDUE") && gestures_up == 2 && mg_begins == 1))
+            fprintf(stderr, "86: failed %d abandons %d order '%s' ups %d begins %d\n", begins_failed, abandons, mg_order,
+                    gestures_up, mg_begins);
+        assert(begins_failed == 1 && abandons == 1 && !strcmp(mg_order, "DUEDUE") && gestures_up == 2 && mg_begins == 1);
+        puts("PASS 86 a release during a failed capture start: up from the release, stop from the turn, once each");
+        return 0;
+    }
+    if (scenario == 85) {
+        /* A taken press whose capture can't start: the hold's ring and level go with it; the next press is whole. */
+        client_ready = true;
+        route_policy = MG_POLICY_BLE_ONLY;
+        begin_fails = true;
+        frame = 0; terminate_after = 160;
+        terminate_task = true;
+        post(MUSE_PTT_DOWN, false); up_at_frame = 30;
+        down_at_frame = 60; down_up_after = 30;
+        if (!setjmp(finish)) voice_task(NULL);
+        /* Its button_down was heard: the failed turn closes it (button_up, stop_mic) once, before the next press's
+         * button_down, and its own release sends no second button_up. */
+        if (!(begins_failed == 1 && abandons == 1 && idle_between && mg_begins == 1 && mg_ends == 1 &&
+              !strcmp(mg_order, "DUEDUE") && gestures_up == 1))
+            fprintf(stderr, "85: failed %d abandons %d idle %d begins %d ends %d order '%s' ups %d\n", begins_failed,
+                    abandons, idle_between, mg_begins, mg_ends, mg_order, gestures_up);
+        assert(begins_failed == 1 && abandons == 1 && idle_between && mg_begins == 1 && mg_ends == 1 &&
+               !strcmp(mg_order, "DUEDUE") && gestures_up == 1);
+        puts("PASS 85 a capture that can't start leaves no ring or level; the next press is whole");
+        return 0;
+    }
+    if (scenario == 89 && subcase == 'a') {
+        /* As 89, with the release lost before the hold threshold: the press, voided during its hold, ends there as a
+         * refused one, with no button_down, claim or capture; the next press is a whole turn. */
+        client_ready = true;
+        route_policy = MG_POLICY_BLE_ONLY;
+        frame = 0; terminate_after = 160;
+        terminate_task = true;
+        post(MUSE_PTT_DOWN, false); up_at_frame = 5;
+        down_at_frame = 60; down_up_after = 30;
+        if (!setjmp(finish)) voice_task(NULL);
+        bool ok = gestures_down == 1 && claims == 1 && !abandons && mg_begins == 1 && mg_ends == 1 &&
+                  !strcmp(mg_order, "DUE") && mg_turn_first_read[0] >= 60 && idle_between && !voided_frames;
+        if (!ok)
+            fprintf(stderr, "89a: downs %d claims %d abandons %d begins %d ends %d order '%s' first read %d idle %d "
+                    "voided %d\n", gestures_down, claims, abandons, mg_begins, mg_ends, mg_order, mg_turn_first_read[0],
+                    idle_between, voided_frames);
+        assert(ok);
+        puts("PASS 89a a press voided during its hold sends, claims and captures nothing; the next press is whole");
+        return 0;
+    }
+    if (scenario == 89 && subcase == 'b') {
+        /* As 89, on the held route (the connect burst): the release is lost as the press's button_down is taken,
+         * after its held turn began. That turn goes with the press, so the next press begins its own. */
+        client_linked = true;
+        held_ok = true;
+        route_policy = MG_POLICY_BLE_ONLY;
+        lose_release_at_down = true;
+        frame = 0; terminate_after = 160;
+        terminate_task = true;
+        post(MUSE_PTT_DOWN, false);
+        down_at_frame = 60; down_up_after = 30;
+        if (!setjmp(finish)) voice_task(NULL);
+        bool ok = held_begins == 2 && held_drops == 1 && presses_refused == 1 && abandons == 1 && held_open &&
+                  mg_begins == 1 && mg_ends == 1 && mg_turn_first_read[0] >= 60 && idle_between && !voided_frames;
+        if (!ok)
+            fprintf(stderr, "89b: held %d dropped %d refused %d abandons %d open %d begins %d ends %d first read %d "
+                    "idle %d voided %d\n", held_begins, held_drops, presses_refused, abandons, held_open, mg_begins,
+                    mg_ends, mg_turn_first_read[0], idle_between, voided_frames);
+        assert(ok);
+        puts("PASS 89b a held press voided after its held turn began drops that turn; the next press begins its own");
+        return 0;
+    }
+    if (scenario == 89) {
+        /* The release is lost to a full input queue: its button_up goes (the input task's, at the release), its edge
+         * never reaches the voice task, and the gesture is voided. The turn ends at once, its press closed, with no
+         * post-roll, no capture on to the cap and no audio once voided (not even the slice read as it was); the next
+         * press is a whole turn. */
+        client_ready = true;
+        route_policy = MG_POLICY_BLE_ONLY;
+        frame = 0; terminate_after = 160;
+        terminate_task = true;
+        post(MUSE_PTT_DOWN, false); up_at_frame = 30;
+        down_at_frame = 60; down_up_after = 30;
+        if (!setjmp(finish)) voice_task(NULL);
+        if (!(mg_ends == 2 && !strcmp(mg_order, "DUEDUE") && gestures_up == 2 && mg_turn_end_read[0] == 30 &&
+              mg_turn_post[0] == 0 && !voided_frames))
+            fprintf(stderr, "89: ends %d order '%s' ups %d first end at %d, %d frames after its up, %d once voided\n",
+                    mg_ends, mg_order, gestures_up, mg_turn_end_read[0], mg_turn_post[0], voided_frames);
+        assert(mg_ends == 2 && !strcmp(mg_order, "DUEDUE") && gestures_up == 2 && mg_turn_end_read[0] == 30 &&
+               mg_turn_post[0] == 0 && !voided_frames);
+        puts("PASS 89 a lost release ends its turn at once; the next press is whole");
+        return 0;
+    }
+    if (scenario == 88) {
+        /* A press during the connect burst (the client's link up, not ready yet: a held live turn) whose button_down
+         * the gadget can't take in order: the held turn it began is dropped, and the press claims, captures and owes
+         * nothing. */
+        client_linked = true;
+        held_ok = true;
+        route_policy = MG_POLICY_BLE_ONLY;
+        press_refused = true;
+        frame = 0; terminate_after = 60;
+        terminate_task = true;
+        post(MUSE_PTT_DOWN, false); up_at_frame = 30;
+        if (!setjmp(finish)) voice_task(NULL);
+        if (!(held_begins == 1 && held_drops == 1 && refused_downs == 1 && presses_refused == 1 && !claims &&
+              !mg_begins && !mg_ends && !mg_order[0]))
+            fprintf(stderr, "88: held %d dropped %d refused %d/%d claims %d begins %d ends %d order '%s'\n", held_begins,
+                    held_drops, refused_downs, presses_refused, claims, mg_begins, mg_ends, mg_order);
+        assert(held_begins == 1 && held_drops == 1 && refused_downs == 1 && presses_refused == 1 && !claims &&
+               !mg_begins && !mg_ends && !mg_order[0]);
+        assert(!muse_mic_ring_on() && level == 0);
+        puts("PASS 88 a held press refused at its button_down drops its held turn and claims nothing");
+        return 0;
+    }
+    if (scenario == 87) {
+        /* As 88, with an earlier press's held turn still open (not yet live or queued): the refused press began no
+         * held turn and drops none, so that earlier turn stays, to go live at the proof or to the clip queue. */
+        client_linked = true;
+        held_ok = true;
+        held_open = true;
+        route_policy = MG_POLICY_BLE_ONLY;
+        press_refused = true;
+        frame = 0; terminate_after = 60;
+        terminate_task = true;
+        post(MUSE_PTT_DOWN, false); up_at_frame = 30;
+        if (!setjmp(finish)) voice_task(NULL);
+        if (!(!held_begins && !held_drops && held_open && refused_downs == 1 && !claims && !mg_begins && !mg_ends &&
+              !mg_order[0]))
+            fprintf(stderr, "87: held %d dropped %d open %d refused %d/%d claims %d begins %d ends %d order '%s'\n",
+                    held_begins, held_drops, held_open, refused_downs, presses_refused, claims, mg_begins, mg_ends,
+                    mg_order);
+        assert(!held_begins && !held_drops && held_open && refused_downs == 1 && !claims && !mg_begins && !mg_ends &&
+               !mg_order[0]);
+        assert(!muse_mic_ring_on() && level == 0);
+        puts("PASS 87 a held press refused at its button_down keeps an earlier press's held turn");
+        return 0;
+    }
+    if (scenario == 84) {
+        /* A press whose button_down the gadget can't take in order (the last press's ends still owed): no claim,
+         * no capture, no audio and no button_up for it; the next press, taken, is a whole turn. */
+        client_ready = true;
+        route_policy = MG_POLICY_BLE_ONLY;
+        press_refused = true;
+        frame = 0; terminate_after = 160;
+        terminate_task = true;
+        post(MUSE_PTT_DOWN, false); up_at_frame = 30;
+        down_at_frame = 60; down_up_after = 30;
+        if (!setjmp(finish)) voice_task(NULL);
+        if (!(refused_downs == 1 && presses_refused == 1 && !strcmp(mg_order, "DUE") && mg_begins == 1 &&
+              mg_ends == 1 && claims == 1 && gestures_up == 1))
+            fprintf(stderr, "84: refused %d/%d order '%s' begins %d ends %d claims %d ups %d\n", refused_downs,
+                    presses_refused, mg_order, mg_begins, mg_ends, claims, gestures_up);
+        /* The ends went right after the refusal (press_refused cleared): still no turn for that press. */
+        assert(refused_downs == 1 && presses_refused == 1 && !strcmp(mg_order, "DUE") && mg_begins == 1 &&
+               mg_ends == 1 && claims == 1 && gestures_up == 1);
+        assert(mg_turn_first_read[0] >= 60);   /* the only capture is the second press's */
+        assert(idle_between);
+        puts("PASS 84 refused press claims and captures nothing; the next press is whole");
         return 0;
     }
     if (scenario == 73) {

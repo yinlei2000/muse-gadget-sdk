@@ -53,7 +53,7 @@ class StopWatchPTT(unittest.TestCase):
         cls.binaries = {}
         # Board 1 is the StopWatch, 2 the AI Passport (low memory), 3 a
         # press-toggle voice-note build, 4 one that resends failed notes. The
-        # ble=1 builds: with musegadgets BLE audio, where a press may go to the
+        # ble=1 builds: with Muse Gadgets BLE audio, where a press may go to the
         # phone instead.
         # Board 5: a touch board with the phone video view (CONFIG_MUSE_VIDEO), its input only.
         for board, realtime, ble in ((1, 1, 0), (0, 1, 0), (1, 0, 0), (0, 0, 0), (2, 0, 0), (3, 0, 0),
@@ -647,7 +647,16 @@ class StopWatchPTT(unittest.TestCase):
         # A new press 100 ms into a post-roll (73) cuts it: turn 1 ends with
         # its stop_mic, turn 2 starts at once, no refused press, no gap in the
         # mic (its pre-roll holds every read since turn 1's end).
-        for scenario in (72, 73, 67, 68):
+        # A press the gadget can't take in order (84: the last press's ends still
+        # owed) claims and captures nothing and owes no button_up, a held press
+        # (88, the connect burst) too, dropping a held turn it began but never an
+        # earlier press's (87); a capture that
+        # can't start (85) leaves no ring or level behind and is closed once, a release
+        # during that failed start (86) included. A release lost to a full input
+        # queue (89) ends its turn at once; lost during the hold (89a), its press
+        # sends, claims and captures nothing; lost as a held press's button_down is
+        # taken (89b), that press's held turn goes with it.
+        for scenario in (72, 73, 67, 68, 84, 85, 86, 87, 88, 89, '89a', '89b'):
             with self.subTest(scenario=scenario):
                 self.run_case('voice', scenario, ble=1)
                 self.run_case('voice', scenario, realtime=0, ble=1)

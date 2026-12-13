@@ -2443,7 +2443,14 @@ its constants.
   share that light, OLED or matrix one at a time: the one up first keeps it
   until it's over while the other waits unshown, and both at once go to the
   update), gets rc 0 (`muse_local_press.h`; a press at any other
-  time, or injected input, never counts). Such an upload's first chunk must
+  time, or injected input, never counts). A board that confirms on its
+  screen (`pairing_on_screen`) is the exception: its talk key confirms no
+  update. While the prompt asks, that key's press is the prompt's and only
+  wakes the screen to the card (over a video covering the card it leaves the
+  view, as any press does; an owner call's video stays, and while the card
+  isn't on show there the press is the call's push-to-talk), and the card's
+  Confirm or a confirm key confirms.
+  Such an upload's first chunk must
   name its length and whole-image SHA-256: one that names none gets rc 11
   (EACCESSDENIED) and no prompt, and so does a chunk with no upload started
   on its link. The press binds to that upload's length and SHA-256 for 600 s,
@@ -2463,7 +2470,9 @@ its constants.
   attempt asks again (within the 10 s re-arm limit). Known
   limit: on a release gadget with a token, a nearby device
   can start a firmware update without the token proof, and the owner's next
-  physical button press (the talk key included) installs it. Where images
+  physical button press (the talk key included, except on a board that
+  confirms on its screen, where the card's Confirm or a confirm key does)
+  installs it. Where images
   are signed, they are signed with the repository's development key, which
   is public, so a valid signature doesn't show who built the image. The ask
   wakes the screen; a passcode-locked gadget wakes to its keypad ("Unlock to

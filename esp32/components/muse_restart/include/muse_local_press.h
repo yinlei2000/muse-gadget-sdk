@@ -27,8 +27,9 @@
  * The update's confirm press (protocols/mgcommands.h, Token proof; test-vectors/mg-update-v2.json, whose reference
  * mg_update_ref.py this follows): on a release build a Bluetooth image change (upload, image state write, erase,
  * reset) from a link whose token proof hasn't matched, set up or not (no device token, or after Forget), needs no
- * phone, no token and no pre-armed hold: ONE physical press on the gadget, any key, the talk key included. Each change
- * is asked about whole (mg_ble.c's request front, mg_smp_front.h, ahead of the SMP core).
+ * phone, no token and no pre-armed hold: ONE physical press on the gadget, any key, the talk key included (but not on
+ * a board that confirms on its screen, the Muse UI's pairing_on_screen: there its Confirm or a confirm key, never its
+ * talk key). Each change is asked about whole (mg_ble.c's request front, mg_smp_front.h, ahead of the SMP core).
  *   - Asking: a change starts the prompt, MUSE_UPDATE_PROMPT_MS ("Press to confirm update" on the update card, a
  *     touch board's Confirm; the status light's confirm pattern on a screenless board). Each change while it asks is
  *     answered rc 10 (EBUSY); the client retries about once a second.
@@ -63,8 +64,9 @@
  *     rc 11, set up or not.
  * Injected input (key=, !IN, the Nordic UART, the bench) never confirms, in any build. Reads stay open. Known limit:
  * on a release gadget with a token, a nearby device can start a firmware update without the token proof, and the
- * owner's next physical button press (the talk key included) installs it. Where images are signed, they are signed
- * with the repository's development key, which is public, so a valid signature doesn't show who built the image.
+ * owner's next physical button press (the talk key included, except on a board that confirms on its screen, where its
+ * Confirm or a confirm key does) installs it. Where images are signed, they are signed with the repository's
+ * development key, which is public, so a valid signature doesn't show who built the image.
  */
 #define MUSE_LOCAL_PRESS_MS 60000
 /* How long the prompt waits for the press (mg-update-v2.json prompt_timeout_ms). */

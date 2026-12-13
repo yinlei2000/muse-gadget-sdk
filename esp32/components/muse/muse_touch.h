@@ -54,8 +54,43 @@ void muse_touch_attach(lv_indev_t *indev);
 bool muse_touch_real(void);
 /* The touch LVGL read last was a bench press a Nordic UART console line armed. */
 bool muse_touch_press_wireless(void);
+
+/*
+ * Checked reads, for controls that act only on a finger on the panel. A board
+ * whose controller read can fail says so from inside its LVGL read callback,
+ * once per read (ok false: the read failed, whatever state it returns; for
+ * the prompts' order that is muse_input_touch_unread, which it calls); a
+ * board that never reports keeps every read UNKNOWN here. Reads are those
+ * through muse_touch's wrapper: LVGL's, and while LVGL is paused the input
+ * task's (muse_touch_poll and the call video's poll). Each task that reads
+ * has its own record: muse_touch_sample and muse_touch_contact_fresh answer
+ * for the calling task's reads only (an LVGL event handler, LVGL's; the input
+ * task's polls, theirs), so a read on another task never changes the answer.
+ */
+typedef enum {
+    MUSE_TOUCH_SAMPLE_UNKNOWN,     /* a failed or unreported controller read, or no read: neither a press nor a lift */
+    MUSE_TOUCH_SAMPLE_PHYSICAL,    /* a successful read of the panel */
+    MUSE_TOUCH_SAMPLE_SYNTHETIC,   /* a bench press (muse_touch_press) */
+} muse_touch_sample_t;
+void muse_touch_read_status(bool ok);
+muse_touch_sample_t muse_touch_sample(void);
+/* Reads begun so far, every task's, each counted before the board reads the
+ * panel: a control arms at this count once it is on show. */
+uint32_t muse_touch_reads(void);
+/* The contact under way, or the one this task's last read lifted: it went
+ * down from a checked release read begun after read `armed` (a finger already
+ * down when a control armed never counts, nor one no read saw lift), and every
+ * read of it so far (its lift included) was a checked panel read. */
+bool muse_touch_contact_fresh(uint32_t armed);
 /* From the input task, every 10 ms: reads the panel itself while LVGL isn't. */
 void muse_touch_poll(void);
+/* A read of the panel as LVGL's is (the board's read, a bench press in its place, the prompts' touch order), from a
+ * task that reads it while LVGL is paused (the live call's video poll): a finger down, and its point. muse_touch's own
+ * code leaves LVGL's input device alone here (a board's read callback, which this runs, still may end LVGL's press).
+ * False before muse_touch_attach, when the read couldn't take the prompts' order in time (it read nothing), and when
+ * the board said the read failed (muse_touch_read_status): no touch either way, so a caller ends a contact under way
+ * without acting on it, and starts nothing for that finger until a read shows no finger. */
+bool muse_touch_read_direct(bool *down, int32_t *x, int32_t *y);
 /* Bench: a touch at (x1, y1) moved to (x2, y2) over ms, then lifted, fed to
  * the sink as if from the panel (10 ms samples, on a task of its own). */
 void muse_touch_inject(int x1, int y1, int x2, int y2, int ms);

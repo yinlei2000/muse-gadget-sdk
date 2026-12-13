@@ -2004,9 +2004,10 @@ static unsigned bench_talk(void)
 }
 
 /* While the update's confirm prompt shows (muse_local_press_prompting: an update over Bluetooth asked for its
- * press), a press of the board's own talk, aux or Enter key confirms it, and that press (and its release) does
- * nothing else. Only the physical keys (poll_buttons): never a touch here (the card's Confirm is muse_ui.c's), the
- * bench's keys or the console's key=. A press at any other time never counts. */
+ * press), a press of the board's own talk, aux or Enter key confirms it (not the talk key on a board that confirms on
+ * its screen: update_prompt_press), and that press (and its release) does nothing else. Only the physical keys
+ * (poll_buttons): never a touch here (the card's Confirm is muse_ui.c's), the bench's keys or the console's key=. A
+ * press at any other time never counts. */
 static atomic_int s_update_wake;   /* 1: an update asks (wake to its card), 2: to the keypad first */
 
 void muse_input_update_wake(bool locked)
@@ -2050,9 +2051,29 @@ static unsigned update_prompt_press(unsigned phys, const uint32_t up[PRESS_KEYS]
          * finger held on the face (MUSE_BTN_TALK_HELD, reported long after it went down). One seen up only before
          * the prompt was on show confirms nothing and does nothing else. */
         bool face = k == 0 && (phys & MUSE_BTN_TALK_HELD);
-        if (press && !face && muse_local_press_prompting()
-            && (muse_local_press_note("a press of the gadget's own key on the update prompt", up[k])
+        /* A board that confirms on its screen (pairing_on_screen): its talk key confirms no update either. Its press
+         * on the prompt is the prompt's, never a talk turn, and only wakes the screen to the card, whose Confirm
+         * takes a tap. While a video covers the prompt (not an owner call's: video_covers_prompt), the press is the
+         * view's, as on every board: it leaves the view and the card shows, confirming nothing. While an owner call
+         * holds the view and the card isn't on show, the press is the call's push-to-talk, confirming nothing. */
+        bool on_screen = k == PRESS_TALK && muse_board->pairing_on_screen;
+#if CONFIG_MUSE_VIDEO
+        bool covered = on_screen && video_covers_prompt();
+#else
+        bool covered = false;
+#endif
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+        covered = covered || (on_screen && muse_call_owner_active() && !muse_local_press_on_show());
+#endif
+        if (press && !face && !covered && muse_local_press_prompting()
+            && (on_screen || muse_local_press_note("a press of the gadget's own key on the update prompt", up[k])
                 || muse_local_press_on_show())) {
+            if (on_screen) {
+                if (muse_state_asleep()) {
+                    set_asleep(false, muse_board->talk_button);
+                }
+                muse_state_poke();
+            }
             phys &= ~keys[k][0];
             if (k == PRESS_TALK) {
                 /* A talk press while a turn is held hands the turn over (talk_input), here to the update: the held

@@ -415,6 +415,81 @@ int main(void) {
         # asking; still asking after the touch from before; refused (rc 11) after the touch since
         self.assertEqual(out, ["1", "1", "2"], out)
 
+    GENERATIONS_DRIVER = r"""
+#include <stdio.h>
+#include <string.h>
+#include "muse_local_press.h"
+int64_t g_now_us = 1000000;
+static bool shown_fn(void) { return true; }
+static muse_update_req_t change(uint8_t which) {   /* an erase or the reset: its key is what a press covers */
+    muse_update_req_t r = { .kind = MUSE_UPDATE_CHANGE };
+    memset(r.key, which, sizeof(r.key));
+    return r;
+}
+int main(void) {
+    /* A Confirm touch is bound to the one update prompt that was on the panel when its finger was last seen up:
+     * update request A asks and is on show at showing 7; a finger goes down on its card (last up at 7). */
+    muse_local_press_set_shown(shown_fn);
+    muse_update_req_t a = change(0xa), b = change(0xb);
+    int a0 = muse_local_press_ask(&a);
+    uint32_t gen_a = muse_local_press_prompt_gen();
+    muse_local_press_shown(gen_a, 7);
+    /* While A asks, request B waits (rc 10) and never becomes the prompt: A's generation stays. */
+    int b0 = muse_local_press_ask(&b);
+    int same = muse_local_press_prompt_gen() == gen_a;
+    /* A new link ends A; B asks as a new prompt, a new generation, not yet on the panel: the finger held from A's
+     * card confirms nothing, before B's frame is on the panel or after (B shows at 9). */
+    muse_local_press_link_new();
+    int b1 = muse_local_press_ask(&b);
+    uint32_t gen_b = muse_local_press_prompt_gen();
+    int q0 = muse_local_press_note("the finger from A's card, B not on show yet", 7);
+    muse_local_press_shown(gen_a, 9);   /* a stale showing of A's generation arms nothing */
+    int q1 = muse_local_press_note("the finger from A's card, A's late showing", 9);
+    muse_local_press_shown(gen_b, 9);
+    int q2 = muse_local_press_note("the finger from A's card, B on show", 7);
+    int p0 = muse_local_press_note("a touch that began on B's card", 9);
+    int b2 = muse_local_press_ask(&b);   /* covered: B goes on */
+    g_now_us += (int64_t)(MUSE_UPDATE_REARM_MS + 1) * 1000;   /* past the re-arm limit */
+    int a1 = muse_local_press_ask(&a);   /* A is not covered by B's press: it asks again, a new prompt */
+    uint32_t gen_a2 = muse_local_press_prompt_gen();
+    /* A timeout between prompts: A's new prompt ends unconfirmed (once rc 11), C asks as a new generation; a finger
+     * last up at B's showing confirms nothing for C, nor does a setup prompt's showing before C's (10). */
+    muse_update_req_t c = change(0xc);
+    g_now_us += (int64_t)(MUSE_UPDATE_PROMPT_MS + 1) * 1000;
+    int a2 = muse_local_press_ask(&c);
+    int c0 = muse_local_press_ask(&c);
+    uint32_t gen_c = muse_local_press_prompt_gen();
+    muse_local_press_shown(gen_c, 11);
+    int q3 = muse_local_press_note("a finger last up at B's showing", 9);
+    int q4 = muse_local_press_note("a finger last up at a setup prompt's showing", 10);
+    int p1 = muse_local_press_note("a touch that began on C's card", 11);
+    printf("%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", a0, b0, same, b1, gen_b != gen_a, q0, q1, q2, p0, b2,
+           a1, a2, c0, q3, q4, p1, gen_c != gen_a2 && gen_a2 != gen_b);
+    return 0;
+}
+"""
+
+    def test_a_confirm_is_bound_to_the_prompt_generation_its_finger_was_seen_up_under(self) -> None:
+        # The touch Confirm's request binding (a board that confirms on its screen):
+        # update A -> B across a reconnect, A's stale showing, A -> timeout -> C, and a setup prompt's showing before.
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in self.FAKES.items():
+                f = Path(d) / "fakes" / name
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(text)
+            (Path(d) / "drv.c").write_text(self.GENERATIONS_DRIVER)
+            exe = Path(d) / "drv"
+            cc = shlex.split(os.environ.get("CC", "cc"))
+            r = subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(Path(d) / "fakes"),
+                                "-I", str(COMP / "include"), str(Path(d) / "drv.c"), str(COMP / "muse_local_press.c"),
+                                str(COMP / "muse_local_press_core.c"), "-o", str(exe)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = subprocess.run([str(exe)], capture_output=True, text=True).stdout.split()
+        # A asks; B waits; A's generation stays; B asks anew (new generation); the finger from A confirms nothing
+        # (B unshown, A's stale showing, B shown); a touch begun on B confirms; B covered, A asks again; that prompt
+        # timed out (rc 11 once); C asks; neither B's nor the setup prompt's finger confirms C; one begun on C does
+        self.assertEqual(out, ["1", "1", "1", "1", "1", "0", "0", "0", "1", "0", "1", "2", "1", "0", "0", "1", "1"], out)
+
     def test_a_covered_card_is_not_on_show(self) -> None:
         # The video view returns before the chrome is drawn (the card's on-show state was left as it last was, so
         # its exit key counted as the update's confirm): the frame that video covers, and the dark screen's, clear it.
@@ -471,7 +546,18 @@ class OnlyTheGadgetsOwnPressOnThePrompt(unittest.TestCase):
 #define MUSE_BTN_ENTER 16u
 #define MUSE_BTN_TALK_HELD (1u << 17)
 enum { PRESS_TALK, PRESS_AUX, PRESS_ENTER, PRESS_ESCAPE, PRESS_KEYS };
-static bool prompting, shown;
+static bool prompting, shown, asleep, covered, owner_call;
+static int pokes, wakes;
+#define CONFIG_MUSE_VIDEO 1
+#define CONFIG_MUSE_GADGET_BLE_LIVE_CALL 1
+static bool video_covers_prompt(void) { return covered; }   /* a video, not an owner call's, over the prompt */
+static bool muse_call_owner_active(void) { return owner_call; }
+typedef struct { bool pairing_on_screen; const char *talk_button; } muse_board_t;
+static muse_board_t board = { .talk_button = "power" };
+static const muse_board_t *muse_board = &board;
+static bool muse_state_asleep(void) { return asleep; }
+static void set_asleep(bool on, const char *why) { (void)why; asleep = on; wakes++; }
+static void muse_state_poke(void) { pokes++; }
 static uint32_t shown_seq;   /* the showing that put the card on show */
 static int notes;
 static bool s_update_took_turn;   /* muse_input.c's: no talk turn held here (test_muse_ptt_ui covers one held) */
@@ -509,6 +595,37 @@ int main(void) {
     /* A key pressed once the card is on show: it confirms, and its release is the prompt's too. */
     assert(prompt_press_at(MUSE_BTN_AUX_PRESS, 2) == 0 && notes == 1);
     assert(prompt_press_at(MUSE_BTN_AUX_RELEASE, 2) == 0);
+    /* A board that confirms on its screen (pairing_on_screen): its talk key's press on the card confirms nothing,
+     * seen up after the card showed or not; it is the prompt's (no talk turn), wakes a dark screen to the card, and
+     * its release goes with it. Another key still confirms. */
+    board.pairing_on_screen = true; prompting = true; asleep = true;
+    assert(prompt_press_at(MUSE_BTN_TALK_PRESS, 2) == 0 && notes == 1 && prompting && !asleep && wakes == 1 && pokes == 1);
+    assert(prompt_press_at(MUSE_BTN_TALK_RELEASE, 2) == 0 && notes == 1);
+    assert(prompt_press_at(face, 2) == face && notes == 1);
+    assert(prompt_press_at(MUSE_BTN_AUX_PRESS, 2) == 0 && notes == 2);
+    assert(prompt_press_at(MUSE_BTN_AUX_RELEASE, 2) == 0);
+    prompting = false;   /* no prompt: the talk key is its own again */
+    assert(prompt_press_at(MUSE_BTN_TALK_PRESS, 2) == MUSE_BTN_TALK_PRESS && pokes == 1);
+    assert(prompt_press_at(MUSE_BTN_TALK_RELEASE, 2) == MUSE_BTN_TALK_RELEASE);
+    /* A video over the card with the screen awake: the talk key's press is the view's, as on every board (it leaves
+     * the view and the card shows), so it wakes and confirms nothing here and its release goes with it. Once the card
+     * shows, the press is the prompt's again. */
+    prompting = true; covered = true;
+    assert(prompt_press_at(MUSE_BTN_TALK_PRESS, 2) == MUSE_BTN_TALK_PRESS && notes == 2 && wakes == 1 && pokes == 1);
+    assert(prompt_press_at(MUSE_BTN_TALK_RELEASE, 2) == MUSE_BTN_TALK_RELEASE);
+    covered = false;
+    assert(prompt_press_at(MUSE_BTN_TALK_PRESS, 2) == 0 && notes == 2 && prompting && pokes == 2);
+    assert(prompt_press_at(MUSE_BTN_TALK_RELEASE, 2) == 0);
+    /* An owner call holds the view and the card isn't on show (under the call's video): the talk key's press is the
+     * call's push-to-talk, not the update's (no poke, no turn handed over) and confirms nothing, its release too.
+     * With the card on show over the call, the press is the prompt's again and only wakes. */
+    owner_call = true; shown = false; s_update_took_turn = false;
+    assert(prompt_press_at(MUSE_BTN_TALK_PRESS, 2) == MUSE_BTN_TALK_PRESS && notes == 2 && prompting && pokes == 2 &&
+           !s_update_took_turn);
+    assert(prompt_press_at(MUSE_BTN_TALK_RELEASE, 2) == MUSE_BTN_TALK_RELEASE);
+    shown = true;
+    assert(prompt_press_at(MUSE_BTN_TALK_PRESS, 2) == 0 && notes == 2 && prompting && pokes == 3 && s_update_took_turn);
+    assert(prompt_press_at(MUSE_BTN_TALK_RELEASE, 2) == 0);
     return 0;
 }
 """

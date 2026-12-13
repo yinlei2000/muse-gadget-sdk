@@ -1743,30 +1743,49 @@ static void poll_video_touch(void)
 {
 #if CONFIG_MUSE_VIDEO
     static bool was_down;
+    static bool lost;   /* a read ended a press without its tap: its finger starts none until a read shows no finger */
     static lv_point_t last;
-    if (!s_touch || call_phase() == MUSE_CALL_NONE || !muse_video_drawing()) {
+    bool over = !s_touch || call_phase() == MUSE_CALL_NONE;   /* read once: both tests see the same call */
+    if (over || !muse_video_drawing()) {
         if (was_down) {
             was_down = false;
             s_press.down = false;
         }
+        if (over) {
+            lost = false;   /* the call's over; a pause in the drawing is no lift, so its finger stays out */
+        }
         return;
     }
-    lv_indev_read_cb_t read = lv_indev_get_read_cb(s_touch);
-    if (!read) {
+    bool down = false;
+    lv_point_t p = { 0 };
+    if (!muse_touch_read_direct(&down, &p.x, &p.y)) {
+        /* No touch from this read (it failed, or couldn't take the prompts' order): the press under way ends
+         * without its tap, as LVGL's own does, and stays ended while its finger stays. */
+        if (was_down) {
+            was_down = false;
+            s_press.down = false;
+            lost = true;
+        }
         return;
     }
-    lv_indev_data_t d = { 0 };
-    read(s_touch, &d);
-    bool down = d.state == LV_INDEV_STATE_PRESSED;
+    if (lost) {
+        /* The ended press's finger: no new press while it stays down; a read with no finger clears this. */
+        lost = down;
+        if (down) {
+            s_press.down = false;   /* any press now is LVGL's, from a pause in the drawing: it ends without its tap */
+            muse_state_poke();
+        }
+        return;
+    }
     if (down && !was_down) {
-        press_down(d.point.x, d.point.y, false, false);   /* the call's video: never a talk surface */
+        press_down(p.x, p.y, false, false);   /* the call's video: never a talk surface */
     } else if (down) {
-        press_move(d.point.x, d.point.y);
+        press_move(p.x, p.y);
     } else if (was_down) {
         press_up(last.x, last.y);
     }
     if (down) {
-        last = d.point;
+        last = p;
         muse_state_poke();
     }
     was_down = down;

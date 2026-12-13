@@ -163,6 +163,9 @@ typedef unsigned TickType_t;
 static bool poll_busy;
 static int xSemaphoreTakeRecursive(SemaphoreHandle_t lock, TickType_t wait) { (void)lock; (void)wait; return !poll_busy; }
 static void xSemaphoreGiveRecursive(SemaphoreHandle_t lock) { (void)lock; }
+/* muse_touch.c's order lock (one reader here: it never waits). */
+static int xSemaphoreTake(SemaphoreHandle_t lock, TickType_t wait) { (void)lock; (void)wait; return pdTRUE; }
+static void xSemaphoreGive(SemaphoreHandle_t lock) { (void)lock; }
 static TaskHandle_t s_input = 1;
 static void xTaskNotifyGive(TaskHandle_t task) { (void)task; }
 static atomic_bool s_arm_poll;
@@ -176,6 +179,11 @@ typedef struct { int32_t x, y; } lv_point_t;
 typedef struct { lv_point_t point; int state; bool continue_reading; } lv_indev_data_t;
 typedef void (*lv_indev_read_cb_t)(lv_indev_t *, lv_indev_data_t *);
 typedef struct { bool (*wanted)(void); void (*sample)(bool pressed, uint16_t x, uint16_t y); } muse_touch_sink_t;
+/* muse_touch.h's per-task read record: every read here is LVGL's task's. */
+typedef enum { MUSE_TOUCH_SAMPLE_UNKNOWN, MUSE_TOUCH_SAMPLE_PHYSICAL, MUSE_TOUCH_SAMPLE_SYNTHETIC } muse_touch_sample_t;
+static TaskHandle_t xTaskGetCurrentTaskHandle(void) { return 1; }
+static void lv_indev_wait_release(lv_indev_t *indev);   /* LVGL's (below) */
+static lv_indev_t *lv_indev_active(void);
 static void muse_input_user_touch(void) {}
 static bool muse_passcode_locked(void) { return false; }
 #include "muse_touch_script.h"

@@ -54,7 +54,8 @@ unsigned muse_input_press_seen_for(unsigned events);
  * read first). */
 void muse_input_prompt_armed(void);
 /* From a board's touch read, on the same task, when the panel couldn't be read: the read reports no finger, but the
- * sample that follows it (muse_input_touch_sample) counts for nothing, neither a lift nor a touch. */
+ * sample that follows it (muse_input_touch_sample) counts for nothing, neither a lift nor a touch. A board that reports
+ * its reads through muse_touch_read_status (muse_touch.h) gets this from its failed one: it needn't call both. */
 void muse_input_touch_unread(void);
 /* From a board's touch read whose reader repeats its last sample between reads (esp_lvgl_adapter, on a panel it reads
  * only after the panel's interrupt), at each read: whether it failed. From a failed read until one that works, every

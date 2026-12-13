@@ -634,29 +634,36 @@ static bool got_event(muse_ptt_t type)
 /*
  * The press's button_down to a musegadgets client goes once the hold
  * threshold passes, and button_up only after a button_down: whoever
- * takes s_gesture_down (the input task at the release, or the turn when it
+ * takes s_gesture_press (the input task at the release, or the turn when it
  * sees the release first) sends the up, so a client never sees an up alone.
  */
-__attribute__((unused)) static atomic_bool s_gesture_down;   /* unused without musegadgets BLE audio */
+__attribute__((unused)) static atomic_uint s_gesture_press;   /* the press whose button_up is owed (its id), 0: none */
+/* The voice task's own: this press's id once its button_down was taken (whatever its release has done since). A
+ * capture that then can't start rolls that press back (mg_voice_press_abandon), even if its button_up already went
+ * or is on its way: the protocol acts on that press only while it is still the one open. */
+__attribute__((unused)) static uint16_t s_press_id;
 
-/* False: the gadget's BLE stack refused this press's button_down (no ready client, recovery mode, or a full capture
- * queue that can't take it in order): no button_up is owed for it, and a BLE or held press starts no turn. */
+/* False: the gadget's BLE stack can't take this press's button_down in order (mg_voice_press_refused says when): no
+ * button_up is owed for it, and the press claims and captures nothing. */
 static bool gesture_down(void)
 {
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
-    bool down = mg_voice_gesture(true);
-    atomic_store(&s_gesture_down, down);   /* a refused button_down owes no up */
-    return down;
-#else
-    return true;
+    uint16_t id = mg_voice_press_down();
+    if (!id) {
+        return false;
+    }
+    s_press_id = id;
+    atomic_store(&s_gesture_press, id);
 #endif
+    return true;
 }
 
 static void gesture_up(void)
 {
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
-    if (atomic_exchange(&s_gesture_down, false)) {
-        mg_voice_gesture(false);
+    uint16_t id = (uint16_t)atomic_exchange(&s_gesture_press, 0u);
+    if (id) {
+        mg_voice_press_up(id);   /* that press's up, only if it is still the one open */
     }
 #endif
 }
@@ -2433,7 +2440,7 @@ static bool postroll_cut_by_press(void)
     return false;
 }
 
-static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake)
+static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake, bool held_began)
 {
     (void)wake;   /* a waking press passed the hold threshold too */
     bool ble = route == MG_ROUTE_BLE || route == MG_ROUTE_HELD;   /* a held live turn is a BLE turn */
@@ -2453,8 +2460,24 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
         muse_state_set_progress(0);
         muse_state_set_caption(ble ? "" : "Recording for later");
     }
-    if (!mg_voice_begin(route, from_client)) {
-        go_idle(ble ? "Open Muse app" : "Couldn't record");
+    /* A manual press muse_input voided after voice_task's check at the hold threshold (an edge of its gesture lost to a
+     * full input queue: a lost edge leaves no microphone open) sends no audio from then on: voided already, it opens
+     * nothing, as a capture that can't start, with no caption of its own. A held turn it began goes with it, as at a
+     * refused button_down; an earlier press's stays. */
+    bool voided = !from_client && s_press_input_epoch != muse_input_call_epoch();
+    if (voided || !mg_voice_begin(route, from_client)) {
+        if (voided && held_began) {
+            mg_voice_press_refused();
+        }
+        if (!from_client && s_press_id) {
+            /* Its button_down taken, its capture not: withdrawn unsent, or closed (its button_up, if the release
+             * hasn't sent one, and its stop_mic). Its release, now or later, sends nothing more. */
+            atomic_store(&s_gesture_press, 0u);
+            mg_voice_press_abandon(s_press_id);
+        }
+        muse_mic_ring_set(false);   /* the hold's ring and level: nothing is captured */
+        muse_state_set_level(0);
+        go_idle(voided ? "" : ble ? "Open Muse app" : "Couldn't record");
         return;
     }
     size_t n = 0;
@@ -2462,7 +2485,7 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
      * always (a released app's own pre-live start_mic too). */
     muse_mic_ring_set(true);
     if (!from_client && !barge_in) {
-        for (size_t i = 0; i < s_pre_fill; i++) {
+        for (size_t i = 0; i < s_pre_fill && s_press_input_epoch == muse_input_call_epoch(); i++) {
             pre_get(i, s_chunk);
             mg_voice_audio(s_chunk, MUSE_AUDIO_CHUNK);
             n += MUSE_AUDIO_CHUNK;
@@ -2487,6 +2510,12 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
         }
         s_chunk_us = esp_timer_get_time();   /* muse_voice_capture_stalled */
         muse_state_set_level(muse_audio_level(s_chunk, MUSE_AUDIO_CHUNK));
+        if (!from_client && !released && s_press_input_epoch != muse_input_call_epoch()) {
+            /* Its release was lost to a full input queue (muse_input voided the whole gesture): a lost edge
+             * leaves no microphone open to the cap. The turn ends now, before this slice goes, its press closed,
+             * with no post-roll. */
+            break;
+        }
         held += MUSE_AUDIO_CHUNK;
         if (!mg_voice_audio(s_chunk, MUSE_AUDIO_CHUNK)) {
             break;   /* the client went, stopped it, or the queue's full */
@@ -2516,8 +2545,13 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
      * client stopping it, a mic error): button_up first, then [stop_mic]
      * (mgcommands: button up -> gesture, stop capture, stop_mic; Android
      * waits 2 s for a stop_mic after a button_up). The release later sends
-     * nothing more: gesture_up() sends the one up. */
-    gesture_up();
+     * nothing more: the press's close sends the one up, whoever claimed it. */
+    if (!from_client && s_press_id) {
+        atomic_store(&s_gesture_press, 0u);
+        mg_voice_press_close(s_press_id);   /* its up (unless it went), then the stop_mic below; a late release: nothing */
+    } else {
+        gesture_up();
+    }
     /* Push-to-talk passed the hold threshold before it got here: every
      * turn that reached the client is kept. */
     bool keep = true;
@@ -2647,7 +2681,7 @@ static void voice_task(void *arg)
                 ESP_LOGI(TAG, "client capture: starting");
                 set_resting(false);
                 AT("client capture");
-                mg_turn(MG_ROUTE_BLE, true, false, false);
+                mg_turn(MG_ROUTE_BLE, true, false, false, false);
                 pre_reset();
                 continue;
             }
@@ -2863,27 +2897,46 @@ static void voice_task(void *arg)
             continue;
         }
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
+        if (route != MG_ROUTE_WIFI && s_press_input_epoch != muse_input_call_epoch()) {
+            /* Voided while held to the threshold (an edge of its gesture lost to a full input queue): it ends here as
+             * a refused press does, before any held turn, button_down or claim; a reply it paused plays on (the
+             * loop's top). */
+            pending_down = false;
+            muse_mic_ring_set(false);
+            muse_state_set_level(0);
+            muse_input_clear_call_pending(s_press_mark);
+            pre_reset();
+            continue;
+        }
+        /* This press began a held turn, the bench guard's or a held live one (not one an earlier press left open). */
+        bool held_began = false;
         if (route == MG_ROUTE_BLE) {
             /* The bench guard (ptt.minrise, off unless a test tool set it): the
              * turn is held on the gadget, button_down and claim included, until
              * its capture rises over its own floor (mg_voice_hold). */
-            mg_voice_hold();
+            held_began = mg_voice_hold();
         } else if (route == MG_ROUTE_HELD) {
             /* The client's link is up but it isn't proven and ready yet
              * (the connect burst): a held live turn, button_down included, live
              * once it is, else an offline clip after 3 s (mg_voice_held_begin). */
-            mg_voice_held_begin();
+            held_began = mg_voice_held_begin();
         }
 #endif
         /* Held past the threshold: now a client hears the press, ahead of its
          * audio (a wake word turn has no press). */
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+        s_press_id = 0;
+#endif
         bool heard = synthetic || gesture_down();
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
         if (!heard && (route == MG_ROUTE_BLE || route == MG_ROUTE_HELD)) {
-            /* A live or held press whose button_down the gadget refused: no turn, no claim and no capture (its
-             * label, audio and stop_mic would reach the client without the press); a held turn it began is dropped
-             * with it (mg_voice_press_refused). */
-            mg_voice_press_refused();
+            /* A live or held press whose button_down the gadget couldn't take in order (the last press's ends
+             * still owed, the capture's queue full): no turn, no claim, no capture and no button_up, even if those
+             * ends go out a moment later; a held turn it began is dropped with it (mg_voice_press_refused); on the
+             * held route an earlier press's stays, live at the proof or a clip at its deadline. */
+            if (route == MG_ROUTE_BLE || held_began) {
+                mg_voice_press_refused();
+            }
             pending_down = false;
             muse_mic_ring_set(false);
             muse_state_set_level(0);
@@ -2909,7 +2962,8 @@ static void voice_task(void *arg)
         }
         if (route == MG_ROUTE_BLE || route == MG_ROUTE_QUEUE || route == MG_ROUTE_HELD) {
             AT("talk turn (BLE, held or queue)");
-            mg_turn(route, false, pending_down, wake);
+            mg_turn(route, false, pending_down, wake, held_began);
+            s_press_id = 0;
             pending_down = false;
             pre_reset();
             continue;

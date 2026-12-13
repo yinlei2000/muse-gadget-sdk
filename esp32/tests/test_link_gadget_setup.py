@@ -1687,6 +1687,11 @@ bool muse_local_press_note(const char *what, uint32_t up_seq) {
     return muse_local_press_core_note(&w, now_ms, false);
 }
 bool muse_local_press_on_show(void) { return muse_local_press_prompting(); }
+/* The board's talk key confirms (no pairing_on_screen), on an awake screen. */
+static const struct { bool pairing_on_screen; const char *talk_button; } input_board, *muse_board = &input_board;
+static bool muse_state_asleep(void) { return false; }
+static void set_asleep(bool asleep, const char *why) { (void)asleep; (void)why; }
+static void muse_state_poke(void) {}
 @BTNS@
 enum { PRESS_TALK, PRESS_AUX, PRESS_ENTER, PRESS_ESCAPE, PRESS_KEYS };
 static bool s_update_took_turn;   /* muse_input.c's: no talk turn held here */
