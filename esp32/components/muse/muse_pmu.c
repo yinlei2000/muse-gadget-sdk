@@ -15,10 +15,14 @@
  */
 
 #include "muse_pmu.h"
+#include "muse_press_order.h"
+
+#include <stdatomic.h>
 
 #include "esp_check.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 static const char *TAG = "muse_pmu";
@@ -73,6 +77,9 @@ static const char *TAG = "muse_pmu";
 
 static i2c_master_dev_handle_t s_dev;
 static bool s_16s_cleared;   /* REG10[2] was on, and the hold in progress cleared it */
+/* REG10's read-modify-writes, one at a time: the key shutdown's (on whichever task polls the key, a prompt's arming
+ * too) and the power-offs'. Each holds it only for its own transfers, which time out. */
+static SemaphoreHandle_t s_cfg_lock;
 
 static esp_err_t rd(uint8_t reg, uint8_t *val)
 {
@@ -116,6 +123,10 @@ static esp_err_t attach(i2c_master_bus_handle_t bus)
 {
     if (s_dev) {
         return ESP_OK;   /* muse_pmu_early() came first */
+    }
+    if (!s_cfg_lock) {
+        static StaticSemaphore_t cfg_lock;
+        s_cfg_lock = xSemaphoreCreateMutexStatic(&cfg_lock);
     }
     i2c_device_config_t cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
@@ -197,6 +208,7 @@ esp_err_t muse_pmu_set_key_shutdown(bool on)
      * a hold already cleared it if s_16s_cleared. */
     esp_err_t err16 = ESP_OK;
     if (on == s_16s_cleared) {
+        xSemaphoreTake(s_cfg_lock, portMAX_DELAY);
         err16 = rd(REG_COMMON_CFG, &v);
         v &= ~CFG_COMMANDS;
         if (err16 == ESP_OK && on) {
@@ -206,63 +218,12 @@ esp_err_t muse_pmu_set_key_shutdown(bool on)
             err16 = wr(REG_COMMON_CFG, v & ~CFG_PWRON_16S);
             s_16s_cleared = err16 == ESP_OK;
         }
+        xSemaphoreGive(s_cfg_lock);
     }
     if (err != ESP_OK || err16 != ESP_OK) {
         ESP_LOGW(TAG, "key shutdown %s: %s", on ? "on" : "off", esp_err_to_name(err != ESP_OK ? err : err16));
     }
     return err != ESP_OK ? err : err16;
-}
-
-static unsigned key_events(uint8_t sts)
-{
-    unsigned ev = 0;
-    if (sts & PKEY_NEG_EDGE) {
-        ev |= MUSE_PMU_KEY_PRESS;
-    }
-    if (sts & PKEY_POS_EDGE) {
-        ev |= MUSE_PMU_KEY_RELEASE;
-    }
-    if (sts & PKEY_SHORT) {
-        ev |= MUSE_PMU_KEY_CLICK;
-    }
-    if (sts & PKEY_LONG) {
-        ev |= MUSE_PMU_KEY_LONG;
-    }
-    return ev;
-}
-
-unsigned muse_pmu_poll_key(void)
-{
-    uint8_t sts;
-    if (!s_dev || rd(REG_INTSTS2, &sts) != ESP_OK) {
-        return 0;
-    }
-    sts &= PKEY_ALL;
-    if (!sts) {
-        return 0;
-    }
-    wr(REG_INTSTS2, sts);   /* write-1-to-clear */
-    return key_events(sts);
-}
-
-esp_err_t muse_pmu_poll_key_witnessed(unsigned *seen)
-{
-    uint8_t sts;
-    if (!seen) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    *seen = 0;
-    if (!s_dev) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    ESP_RETURN_ON_ERROR(rd(REG_INTSTS2, &sts), TAG, "power-key status");
-    sts &= PKEY_ALL;
-    *seen = key_events(sts);   /* what the read saw, whatever the clear does */
-    if (sts) {
-        /* A failed clear is not a no-edge read; it may or may not have cleared them. */
-        ESP_RETURN_ON_ERROR(wr(REG_INTSTS2, sts), TAG, "power-key clear");
-    }
-    return ESP_OK;
 }
 
 /* The reading, and in *has_battery whether the AXP2101 sees a battery (REG00[3]). */
@@ -294,10 +255,136 @@ static esp_err_t read_power(muse_power_t *out, bool *has_battery)
     return ESP_OK;
 }
 
+/* The pairing prompt's showing read before the last key read that left nothing latched (it found none, or cleared
+ * what it took): a press latched by a later read was pressed after it. Atomic: a board may read the latch from more
+ * than one task (the input task's polls, a prompt's arming), one at a time under the input task's poll lock
+ * (poll_buttons(): muse_pmu_poll_key_witnessed), while poll_buttons() asks muse_pmu_key_due. */
+static atomic_uint s_key_read_seq;
+
+bool muse_pmu_key_due(unsigned *tick, unsigned every)
+{
+    bool due = (*tick)++ % every == 0;
+    return due || atomic_load(&s_key_read_seq) != muse_link_prompt_seq();   /* a showing no read has covered yet: now */
+}
+
+/* PWR down after the edges reported so far; a press held back from the read that reported the release before it, and
+ * the showing it was seen up under. */
+static bool s_key_down, s_press_due;
+static uint32_t s_press_due_up;
+
+/* The latch's bits as MUSE_PMU_KEY_* events, unordered. */
+static unsigned key_events(uint8_t sts)
+{
+    unsigned ev = 0;
+    if (sts & PKEY_NEG_EDGE) {
+        ev |= MUSE_PMU_KEY_PRESS;
+    }
+    if (sts & PKEY_POS_EDGE) {
+        ev |= MUSE_PMU_KEY_RELEASE;
+    }
+    if (sts & PKEY_SHORT) {
+        ev |= MUSE_PMU_KEY_CLICK;
+    }
+    if (sts & PKEY_LONG) {
+        ev |= MUSE_PMU_KEY_LONG;
+    }
+    return ev;
+}
+
+unsigned muse_pmu_key_order(unsigned seen, uint32_t up_seq)
+{
+    unsigned ev = 0;
+    if (s_press_due) {
+        s_press_due = false;
+        ev |= MUSE_PMU_KEY_PRESS;
+        muse_input_press_seen_up(s_press_due_up);
+    }
+    if (!seen) {
+        return ev;
+    }
+
+    bool press = seen & MUSE_PMU_KEY_PRESS, release = seen & MUSE_PMU_KEY_RELEASE;
+    if (press && release && s_key_down && !(ev & MUSE_PMU_KEY_PRESS) && !(seen & MUSE_PMU_KEY_CLICK)) {
+        /* Down at the last read, both edges since and no short press: its release, then a new press still down (that
+         * one let go too would have been a short press). The release now, the press at the next read, so no poll
+         * reads them as a press and its release. With a short press latched (the new press let go too, or the one
+         * held was itself short: the latch can't tell) both are reported together, and the key counts as up. */
+        s_press_due = true;
+        s_press_due_up = up_seq;   /* up at the read before, not at this report */
+        press = false;
+    } else if (press || release) {
+        s_key_down = press && !release;
+    }
+    if (press) {
+        ev |= MUSE_PMU_KEY_PRESS;
+        muse_input_press_seen_up(up_seq);   /* up at the read before, not at this report */
+    }
+    if (release) {
+        ev |= MUSE_PMU_KEY_RELEASE;
+    }
+    return ev | (seen & (MUSE_PMU_KEY_CLICK | MUSE_PMU_KEY_LONG));
+}
+
+void muse_pmu_key_order_drop(unsigned seen)
+{
+    bool press = seen & MUSE_PMU_KEY_PRESS, release = seen & MUSE_PMU_KEY_RELEASE;
+    s_press_due = false;
+    if (press != release) {
+        s_key_down = press;
+    } else if (press && (seen & MUSE_PMU_KEY_CLICK)) {
+        s_key_down = false;   /* both edges and a short press: up after them, as muse_pmu_key_order counts them */
+    }
+}
+
+unsigned muse_pmu_poll_key(void)
+{
+    uint8_t sts;
+    uint32_t seq = muse_link_prompt_seq();
+    if (!s_dev || rd(REG_INTSTS2, &sts) != ESP_OK) {
+        return 0;
+    }
+    uint32_t up_seq = atomic_load(&s_key_read_seq);
+    sts &= PKEY_ALL;
+    if (sts && wr(REG_INTSTS2, sts) != ESP_OK) {   /* write-1-to-clear */
+        return 0;   /* still latched: reported once a clear works, never as pressed after this read */
+    }
+    atomic_store(&s_key_read_seq, seq);
+    return muse_pmu_key_order(key_events(sts), up_seq);
+}
+
 esp_err_t muse_pmu_read_power(muse_power_t *out)
 {
     bool battery;
     return read_power(out, &battery);
+}
+
+esp_err_t muse_pmu_poll_key_witnessed(unsigned *seen, uint32_t *up_seq)
+{
+    uint8_t sts;
+    if (!seen) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *seen = 0;
+    if (up_seq) {
+        *up_seq = 0;   /* no up evidence unless the read completes */
+    }
+    if (!s_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint32_t seq = muse_link_prompt_seq();   /* before the read, as muse_pmu_poll_key */
+    ESP_RETURN_ON_ERROR(rd(REG_INTSTS2, &sts), TAG, "power-key status");
+    sts &= PKEY_ALL;
+    *seen = key_events(sts);   /* what the read saw, whatever the clear does */
+    if (sts) {
+        /* A failed clear is not a no-edge read; it may or may not have cleared them. */
+        ESP_RETURN_ON_ERROR(wr(REG_INTSTS2, sts), TAG, "power-key clear");
+    }
+    /* Complete: nothing latched now. Its edges were latched after the last complete read's showing. */
+    uint32_t prev = atomic_exchange(&s_key_read_seq, seq);
+    if (up_seq) {
+        *up_seq = prev;
+    }
+    return ESP_OK;
 }
 
 esp_err_t muse_pmu_read_power_gauged(muse_power_t *out)
@@ -348,26 +435,30 @@ esp_err_t muse_pmu_early(i2c_master_bus_handle_t bus, muse_cd_reading_t *out)
     return ESP_OK;
 }
 
-esp_err_t muse_pmu_power_off(void)
+/* REG10's power-off command, its other bits as read now (s_cfg_lock held). */
+static esp_err_t power_off_locked(void)
 {
     uint8_t v;
-    if (!s_dev) {
-        return ESP_ERR_INVALID_STATE;
-    }
     ESP_RETURN_ON_ERROR(rd(REG_COMMON_CFG, &v), TAG, "read common cfg");
     ESP_LOGI(TAG, "powering off");
     return wr(REG_COMMON_CFG, v | 0x01);
 }
 
-esp_err_t muse_pmu_power_off_if_battery_below(int pct)
+esp_err_t muse_pmu_power_off(void)
 {
-    uint8_t cfg, on, gauge, s1;
     if (!s_dev) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (pct <= 0 || pct > 100) {
-        return ESP_ERR_INVALID_ARG;
-    }
+    xSemaphoreTake(s_cfg_lock, portMAX_DELAY);
+    esp_err_t err = power_off_locked();
+    xSemaphoreGive(s_cfg_lock);
+    return err;
+}
+
+/* muse_pmu_power_off_if_battery_below's checks and command, from its read of REG10 to its write (s_cfg_lock held). */
+static esp_err_t power_off_if_battery_below_locked(int pct)
+{
+    uint8_t cfg, on, gauge, s1;
     /* A failed transfer is ESP_FAIL, whatever the driver returned (ESP_ERR_INVALID_STATE too, for a bus it
      * couldn't clear): ESP_ERR_INVALID_STATE here is only this check's own refusal. */
     ESP_RETURN_ON_FALSE(rd(REG_COMMON_CFG, &cfg) == ESP_OK, ESP_FAIL, TAG, "read common cfg");
@@ -391,4 +482,18 @@ esp_err_t muse_pmu_power_off_if_battery_below(int pct)
     ESP_RETURN_ON_FALSE(wr(REG_COMMON_CFG, (cfg & ~CFG_COMMANDS) | CFG_POWER_OFF) == ESP_OK, ESP_FAIL, TAG,
                         "power-off command");
     return ESP_OK;
+}
+
+esp_err_t muse_pmu_power_off_if_battery_below(int pct)
+{
+    if (!s_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (pct <= 0 || pct > 100) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    xSemaphoreTake(s_cfg_lock, portMAX_DELAY);
+    esp_err_t err = power_off_if_battery_below_locked(pct);
+    xSemaphoreGive(s_cfg_lock);
+    return err;
 }

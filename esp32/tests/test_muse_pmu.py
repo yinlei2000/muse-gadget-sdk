@@ -34,11 +34,11 @@ def cc():
     return shlex.split(os.environ.get("CC", "cc"))
 
 
-def functions(source, name):
-    """Every definition of a static function, in order (a board can have one
-    per #if branch)."""
+def functions(source, name, linkage="static "):
+    """Every definition of a function (static, unless linkage says otherwise), in order (a board can have one per #if
+    branch)."""
     found = []
-    for match in re.finditer(r"^static (?:unsigned|int|void) " + name + r"\([^)]*\)\n\{", source, re.M):
+    for match in re.finditer(r"^" + linkage + r"(?:unsigned|int|void) " + name + r"\([^)]*\)\n\{", source, re.M):
         depth, end = 1, source.index("{", match.start()) + 1
         while depth:
             depth += (source[end] == "{") - (source[end] == "}")
@@ -97,6 +97,12 @@ class MusePmu(unittest.TestCase):
     def test_checked_key_read_is_complete_only_after_a_good_read_and_clear(self):
         self.run_case(8)
 
+    def test_a_latched_press_was_seen_up_at_the_read_before(self):
+        self.run_case(9)
+
+    def test_checked_read_orders_its_presses_as_the_latched_read_does(self):
+        self.run_case(10)
+
 
 # Fakes for the boards' poll_buttons(): GPIO buttons and the PMU's latched key
 # edges, one queued per poll, and every muse_pmu_set_key_shutdown() call.
@@ -108,10 +114,20 @@ FAKES = r'''
 #define ESP_FAIL -1
 typedef int esp_err_t;
 #define FAKE static __attribute__((unused))   /* not every board calls every fake */
-typedef struct { unsigned next; } muse_gpio_button_t;
+#include <stdint.h>
+typedef struct { unsigned next; uint32_t up_seq; } muse_gpio_button_t;
 FAKE unsigned muse_gpio_button_poll(muse_gpio_button_t *b) { unsigned e = b->next; b->next = 0; return e; }
 static unsigned s_pmu_key;
 FAKE unsigned muse_pmu_poll_key(void) { unsigned e = s_pmu_key; s_pmu_key = 0; return e; }
+FAKE unsigned muse_input_press_seen_for(unsigned events) { return events; }   /* each key's evidence: test_pairing_fresh_press */
+FAKE void muse_input_press_seen_up(uint32_t seq) { (void)seq; }
+/* A new prompt showing: the next poll reads the key, whatever the count (muse_pmu.c). */
+static bool new_showing;
+FAKE bool muse_pmu_key_due(unsigned *tick, unsigned every) {
+    bool due = (*tick)++ % every == 0 || new_showing;
+    new_showing = false;
+    return due;
+}
 static int calls;
 static bool shutdown_on = true;
 static esp_err_t set_err;
@@ -136,9 +152,7 @@ class PowerKeyTalkBoards(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         header = (MUSE / "muse_board.h").read_text()
         pmu = (MUSE / "muse_pmu.h").read_text()
-        link = (MUSE / "muse_link.h").read_text()   # MUSE_LINK_PRESS_SETTLE_MS: the Stack-Chan's KEY_FRESH_MS
-        cls.flags = (defines(header, r"MUSE_BTN_\w+") + "\n" + defines(pmu, r"MUSE_PMU_KEY_\w+") + "\n"
-                     + defines(link, r"MUSE_LINK_PRESS_SETTLE_MS") + "\n")
+        cls.flags = defines(header, r"MUSE_BTN_\w+") + "\n" + defines(pmu, r"MUSE_PMU_KEY_\w+") + "\n"
 
     @classmethod
     def tearDownClass(cls):
@@ -211,9 +225,12 @@ int main(void) {
 ''')
 
     def test_m5stack_cores3_pwr(self):
-        source = self.board("board_m5stack_cores3.c")
+        self.check_m5stack_pwr("board_m5stack_cores3.c")   # the Stack-Chan's checked read: stackchan_pwr(3)
+
+    def check_m5stack_pwr(self, name):
+        source = self.board(name)
         (poll,) = functions(source, "poll_buttons")
-        self.build_and_run("cores3", defines(source, r"PMU_KEY_EVERY") + r'''
+        self.build_and_run(name[:-2], defines(source, r"PMU_KEY_EVERY") + r'''
 static bool s_pmu = true;
 ''' + poll + r'''
 /* The PMU is read every PMU_KEY_EVERY polls. */
@@ -235,16 +252,26 @@ int main(void) {
     assert(poll_pmu(MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_RELEASE | MUSE_PMU_KEY_CLICK) ==
            (MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE));
     assert(calls == 2 && shutdown_on);
-    /* Held, then release and a new press inside one read: still held. */
+    /* Held, then both edges inside one read (let go and pressed, or let go, pressed and let go: the latch can't
+     * tell): up after them. The new press takes the turn (released first, talk_button's order) and lets it go at
+     * the next poll, so no turn stays open with PWR up, and the hold-off's shutdown is back on. */
     poll_pmu(MUSE_PMU_KEY_PRESS);
     assert(calls == 3 && !shutdown_on);
-    poll_pmu(MUSE_PMU_KEY_RELEASE | MUSE_PMU_KEY_PRESS);
-    assert(calls == 3 && !shutdown_on);
-    poll_pmu(MUSE_PMU_KEY_RELEASE);
-    assert(calls == 4 && shutdown_on);
+    s_pmu_key = MUSE_PMU_KEY_RELEASE | MUSE_PMU_KEY_PRESS;
+    unsigned both = 0;
+    while (s_pmu_key) both = poll_buttons();       /* up to the poll that reads the PMU */
+    assert(both == (MUSE_BTN_TALK_RELEASE | MUSE_BTN_TALK_PRESS) && calls == 4 && shutdown_on);
+    assert(poll_buttons() == MUSE_BTN_TALK_RELEASE);
+    assert(poll_pmu(0) == 0);
     /* The PMU not answering doesn't stop the talk. */
     set_err = ESP_FAIL;
     assert(poll_pmu(MUSE_PMU_KEY_PRESS) == MUSE_BTN_TALK_PRESS && calls == 5);
+    poll_pmu(MUSE_PMU_KEY_RELEASE);
+    /* A prompt shows between reads: its first poll (its arming's) reads the key. */
+    poll_buttons();
+    s_pmu_key = MUSE_PMU_KEY_PRESS;
+    new_showing = true;
+    assert(poll_buttons() == MUSE_BTN_TALK_PRESS);
     return 0;
 }
 ''')
@@ -268,18 +295,35 @@ int main(void) {
         update take counts. A hold-off update that succeeds within the budget lets the press out; one that
         fails after 50 ms (a timeout, the hold-off left as it was, a prompt drawn meanwhile) or a slow read
         and clear leaves it past KEY_FRESH_MS, so it counts for nothing; its release still does. No press
-        ever goes out more than KEY_FRESH_MS after it began."""
+        ever goes out more than KEY_FRESH_MS after it began, but a re-press the press order holds back one read
+        (muse_pmu_key_order: case 3), which goes out at the next complete, fresh read."""
         self.stackchan_pwr(2)
+
+    def test_m5stack_stackchan_pwr_keeps_the_latched_reads_order(self):
+        """The checked read's presses go out in muse_pmu_key_order's order (muse_pmu.c's own), each with where PWR
+        was last seen up (the showing read before the complete read before it). Held, both edges with a short press
+        in one read are a click: its release and a new press that lets go at the next poll, and the hold-off is back
+        on; with no short press, the release now and the new press at the next read, the hold-off left off. A prompt
+        that shows between reads has its first poll read the key; a keys_stale from the input task is taken at the
+        next poll that reads the key and drops any press, one the order holds back too, and a click from held among
+        what it drops leaves PWR up, as the order counts it."""
+        self.stackchan_pwr(3)
 
     def stackchan_pwr(self, case):
         source = self.board("board_m5stack_stackchan.c")
         (poll,) = functions(source, "poll_buttons")
         (stale,) = functions(source, "keys_stale")
+        (begin,) = functions(source, "stale_keys_begin")
         (hold,) = functions(source, "key_hold_follows")
         (sync,) = functions(source, "key_hold_sync")
         (edges,) = functions(source, "stale_edges")
         (drain,) = functions(source, "stale_keys_drain")
+        pmu = (MUSE / "muse_pmu.c").read_text()
+        (order,) = functions(pmu, "muse_pmu_key_order", linkage="")
+        (drop,) = functions(pmu, "muse_pmu_key_order_drop", linkage="")
+        order = re.sub(r"\bmuse_input_press_seen_up\b", "press_seen_up", "static " + order + "\nstatic " + drop + "\n")
         self.build_and_run("stackchan%d" % case, defines(source, r"PMU_KEY_EVERY|KEY_FRESH_MS") + r"""
+#include <stdatomic.h>
 #include <stdint.h>
 #define TAG "stackchan"
 #define ESP_ERR_INVALID_STATE 0x103
@@ -297,8 +341,12 @@ static int read_faults, clear_faults, applied_clear_faults, reads;
 static int64_t read_us, clear_us, hold_us;   /* what the read, the clear and the hold-off update take */
 static int64_t prompt_at = -1;   /* a prompt drawn while the hold-off update runs */
 static void hold_takes_time(void) { now_us += hold_us / 2; prompt_at = now_us; now_us += hold_us - hold_us / 2; }
-static esp_err_t muse_pmu_poll_key_witnessed(unsigned *seen) {
+/* A complete read (ESP_OK) says where its press was seen up: the showing (prompt) read before the complete read
+ * before it, as muse_pmu.c does; anything else, 0. */
+static uint32_t prompt, read_seq, seen_up = UINT32_MAX;
+static esp_err_t muse_pmu_poll_key_witnessed(unsigned *seen, uint32_t *up_seq) {
     *seen = 0;
+    if (up_seq) *up_seq = 0;
     reads++;
     now_us += read_us;
     if (read_faults) { read_faults--; return ESP_FAIL; }
@@ -309,11 +357,20 @@ static esp_err_t muse_pmu_poll_key_witnessed(unsigned *seen) {
     if (applied_fault) applied_clear_faults--;
     s_latch = arrive;
     arrive = 0;
-    return applied_fault ? ESP_FAIL : ESP_OK;
+    if (applied_fault) return ESP_FAIL;
+    if (up_seq) *up_seq = read_seq;
+    read_seq = prompt;
+    return ESP_OK;
 }
-""" + "static bool s_keys_stale, s_stale_release_sent;   /* the board's own (with its statics) */\n"
+/* muse_pmu.c's press order and its drop, with their statics: each press the order reports says where PWR was
+ * last seen up (seen_up). */
+static bool s_key_down, s_press_due;
+static uint32_t s_press_due_up;
+static void press_seen_up(uint32_t seq) { seen_up = seq; }
+""" + order + "static bool s_keys_stale, s_stale_release_sent;   /* the board's own (with its statics) */\n"
+          + "static atomic_bool s_keys_stale_asked;\n"
           + "static int64_t s_key_read_us;\n" + "static bool s_hold_wanted = true;\nstatic int s_hold_applied = -1;\n"
-          + stale + hold + sync + edges + drain + poll + r"""
+          + begin + stale + hold + sync + edges + drain + poll + r"""
 /* One PMU read's worth of polls, the latch holding key first; a press that goes out is never older than
  * KEY_FRESH_MS (from when it was latched). */
 static int64_t pressed_at;
@@ -333,6 +390,57 @@ int main(int argc, char **argv) {
     assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == MUSE_BTN_TALK_RELEASE && shutdown_on);
     assert(poll_pmu(MUSE_PMU_KEY_PRESS) == MUSE_BTN_TALK_PRESS && !shutdown_on);
     assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == MUSE_BTN_TALK_RELEASE && shutdown_on);
+    if (argv[1][0] == '3') {
+        prompt = 3;
+        poll_pmu(0);                                       /* a complete read under showing 3 */
+        prompt = 4;                                        /* a prompt shows; PWR goes down after it */
+        assert(poll_pmu(MUSE_PMU_KEY_PRESS) == MUSE_BTN_TALK_PRESS && seen_up == 3 && !shutdown_on);
+        /* Held, then let go and clicked inside one read (both edges and a short press): up after them. The new press
+         * takes the turn (released first, talk_button's order) and lets it go at the next poll, so no turn stays
+         * open with PWR up, and the hold-off is back on. */
+        int at = calls;
+        s_latch = MUSE_PMU_KEY_RELEASE | MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_CLICK;
+        unsigned both = 0;
+        while (s_latch) { now_us += 10000; both = poll_buttons(); }   /* up to the poll that reads the PMU */
+        assert(both == (MUSE_BTN_TALK_RELEASE | MUSE_BTN_TALK_PRESS) && seen_up == 4 && calls == at + 1 && shutdown_on);
+        now_us += 10000;
+        assert(poll_buttons() == MUSE_BTN_TALK_RELEASE);
+        assert(poll_pmu(0) == 0 && calls == at + 1);
+        /* Held, then let go and pressed again inside one read with no short press: the release now and the new
+         * press, still down, at the next read, counted from the read before the release's; the hold-off stays off. */
+        assert(poll_pmu(MUSE_PMU_KEY_PRESS) == MUSE_BTN_TALK_PRESS && !shutdown_on);
+        at = calls;
+        prompt = 5;
+        assert(poll_pmu(MUSE_PMU_KEY_RELEASE | MUSE_PMU_KEY_PRESS) == MUSE_BTN_TALK_RELEASE);
+        seen_up = UINT32_MAX;
+        assert(poll_pmu(0) == MUSE_BTN_TALK_PRESS && seen_up == 4 && calls == at && !shutdown_on);
+        assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == MUSE_BTN_TALK_RELEASE && shutdown_on);
+        /* A prompt shows between reads: its first poll (its arming's) reads the key. */
+        now_us += 10000;
+        poll_buttons();
+        prompt = 6;
+        s_latch = MUSE_PMU_KEY_PRESS;
+        new_showing = true;
+        now_us += 10000;
+        assert(poll_buttons() == MUSE_BTN_TALK_PRESS && seen_up == 5);
+        poll_pmu(MUSE_PMU_KEY_RELEASE);
+        /* keys_stale from the input task: the next poll that reads the key drains first and drops any press, the one
+         * the order holds back too; a release and a new press after it count. */
+        assert(poll_pmu(MUSE_PMU_KEY_PRESS) == MUSE_BTN_TALK_PRESS);
+        assert(poll_pmu(MUSE_PMU_KEY_RELEASE | MUSE_PMU_KEY_PRESS) == MUSE_BTN_TALK_RELEASE);   /* its press held back */
+        keys_stale();
+        assert(!s_keys_stale && atomic_load(&s_keys_stale_asked));
+        assert(poll_pmu(MUSE_PMU_KEY_PRESS) == 0 && !atomic_load(&s_keys_stale_asked) && !s_keys_stale);
+        assert(poll_pmu(0) == 0);
+        assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == MUSE_BTN_TALK_RELEASE);
+        assert(poll_pmu(MUSE_PMU_KEY_PRESS) == MUSE_BTN_TALK_PRESS);
+        /* Held, then let go and clicked while the latch is stale: no press, and up after them as the order counts a
+         * click from held, so the next read's two edges are a press and its release, nothing held back. */
+        keys_stale();
+        assert(poll_pmu(MUSE_PMU_KEY_RELEASE | MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_CLICK) == MUSE_BTN_TALK_RELEASE);
+        assert(poll_pmu(MUSE_PMU_KEY_RELEASE | MUSE_PMU_KEY_PRESS) == (MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE));
+        return 0;
+    }
     if (argv[1][0] == '2') {
         /* The last complete read began at t0; a press latched right after it; the next read begins about
          * 210 ms on, its read and clear take 10 ms each, and the hold-off update 10 ms, done: out at 240 ms. */
@@ -499,19 +607,21 @@ int main(void) {
     for (int i = 0; i < 750; i++) assert(poll_pmu(0) == 0);
     assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == MUSE_BTN_TALK_RELEASE);
     assert(calls == 2 && shutdown_on);
-    /* A whole press inside one read is dropped, and so leaves it on. */
-    assert(poll_pmu(MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_RELEASE) == 0);
-    assert(calls == 2 && shutdown_on);
-    /* KEY3 held through a PWR press: PWR still decides. */
+    /* A whole press inside one read (a click between reads) is a tap: its press and its release, PWR up after it. */
+    assert(poll_pmu(MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_RELEASE) == (MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE));
+    assert(calls == 3 && shutdown_on);
+    assert(poll_pmu(0) == 0);
+    /* KEY3 held through a PWR press: PWR's press hands talk to it (KEY3's let go first, PWR's press its own), and
+     * PWR's release ends it; KEY3's, after, ends nothing. */
     s_key.next = MUSE_BTN_TALK_PRESS;
     assert(poll_pmu(0) == MUSE_BTN_TALK_PRESS);
-    assert(poll_pmu(MUSE_PMU_KEY_PRESS) == 0 && calls == 3 && !shutdown_on);
-    assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == 0 && calls == 4 && shutdown_on);
+    assert(poll_pmu(MUSE_PMU_KEY_PRESS) == (MUSE_BTN_TALK_RELEASE | MUSE_BTN_TALK_PRESS) && calls == 4 && !shutdown_on);
+    assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == MUSE_BTN_TALK_RELEASE && calls == 5 && shutdown_on);
     s_key.next = MUSE_BTN_TALK_RELEASE;
-    assert(poll_pmu(0) == MUSE_BTN_TALK_RELEASE && calls == 4);
+    assert(poll_pmu(0) == 0 && calls == 5);
     /* BOOT is aux. */
     s_boot.next = MUSE_BTN_TALK_PRESS;
-    assert(poll_pmu(0) == MUSE_BTN_AUX_PRESS && calls == 4);
+    assert(poll_pmu(0) == MUSE_BTN_AUX_PRESS && calls == 5);
     return 0;
 }
 ''')

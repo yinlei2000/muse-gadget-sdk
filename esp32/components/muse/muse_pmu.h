@@ -51,14 +51,36 @@ esp_err_t muse_pmu_keep_rails(uint8_t dcdc, uint16_t ldo);
  * Others leave it as the PMU has it. ESP_ERR_INVALID_STATE without a PMU. */
 esp_err_t muse_pmu_set_key_shutdown(bool on);
 
-/* Returns and clears latched MUSE_PMU_KEY_* events. */
+/* Returns and clears latched MUSE_PMU_KEY_* events. From poll_buttons() only: a press tells the input task the key
+ * was last seen up at the read before (muse_input_press_seen_up). PWR down at the last read, then its release and a
+ * new press still down: the release now and the press at the next read (never both in one). */
 unsigned muse_pmu_poll_key(void);
-/* Checked variant: reads, then clears, the latched MUSE_PMU_KEY_* events.
+/* Whether poll_buttons() reads the key on this call: every `every` calls (tick, the board's count), and on every call
+ * from a new showing until a read has worked under it, so a showing's arming reads the key itself. */
+bool muse_pmu_key_due(unsigned *tick, unsigned every);
+/* Checked variant: reads, then clears, the latched MUSE_PMU_KEY_* events,
+ * as the read saw them (unordered: muse_pmu_key_order orders them).
  * *seen is what a read that succeeded saw, even when its clear then failed
  * (a clear that fails may or may not have taken effect); 0 when the read
  * failed. Only ESP_OK, the read and any clear both done, makes *seen a
- * complete sample: a failed read or clear is not a no-edge read. */
-esp_err_t muse_pmu_poll_key_witnessed(unsigned *seen);
+ * complete sample: a failed read or clear is not a no-edge read. A complete
+ * read counts for muse_pmu_key_due, and up_seq (may be NULL; 0 unless
+ * ESP_OK) is the pairing prompt's showing read before the complete read
+ * before it: where a press this read saw was last seen up. Any task, one
+ * caller at a time (poll_buttons(), under the input task's poll lock);
+ * poll_buttons() reports a press only through muse_pmu_key_order. */
+esp_err_t muse_pmu_poll_key_witnessed(unsigned *seen, uint32_t *up_seq);
+/* From poll_buttons() only, for a complete, fresh read's *seen and up_seq
+ * (muse_pmu_poll_key_witnessed): muse_pmu_poll_key's order (a press held back
+ * from the read that reported the release before it, reported here), each
+ * press it returns telling the input task where the key was last seen up
+ * (muse_input_press_seen_up). */
+unsigned muse_pmu_key_order(unsigned seen, uint32_t up_seq);
+/* A read whose edges count for no press (a failed read or clear, or a latch
+ * of unknown age): a press held back goes, and the key's level follows a
+ * lone edge the read saw, or is up after both edges with a short press, as
+ * muse_pmu_key_order counts them. */
+void muse_pmu_key_order_drop(unsigned seen);
 
 esp_err_t muse_pmu_read_power(muse_power_t *out);
 /* The same, for a board that shuts down by the gauge's percentage: the

@@ -552,7 +552,7 @@ class StackChanMotionTest(unittest.TestCase):
         start = source.index('#define TAG "stackchan"')
         prelude = source[start:source.index("/* ----", start)]
         # Without the power key's state: only the key reader uses it, and these cases don't take that.
-        prelude = re.sub(r"^static [^;\n]*\b(?:s_keys_stale|s_key_read_us|s_hold_wanted|s_hold_applied)\b[^\n]*\n",
+        prelude = re.sub(r"^static [^;\n]*\b(?:s_keys_stale|s_keys_stale_asked|s_key_read_us|s_hold_wanted|s_hold_applied)\b[^\n]*\n",
                          "", prelude, flags=re.M)
         names = ("clamp_int", "scs_write_pos", "scs_set_torque", "scs_read_feedback", "pitch_stall_reset",
                  "pitch_check_stall", "py32_write_reg", "py32_write_reg8", "stackchan_set_leds_rgb",
